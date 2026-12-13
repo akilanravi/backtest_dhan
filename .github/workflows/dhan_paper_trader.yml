@@ -1,22 +1,31 @@
-name: DhanHQ Live Paper Trading & 60-Day Backtest (All 221 F&O)
+name: DhanHQ Live Paper Trading & 1-Year / 60-Day Backtest (All 221 F&O)
 
 on:
   schedule:
-    # Runs every 5 minutes during NSE market hours (09:25 to 15:20 IST = 03:55 to 09:50 UTC), Monday to Friday
     - cron: '55 3 * * 1-5'
     - cron: '*/5 4-8 * * 1-5'
     - cron: '0-50/5 9 * * 1-5'
   workflow_dispatch:
     inputs:
       run_mode:
-        description: 'Execution Mode: live (real-time DhanHQ paper trade), backtest60d (60-day NSE 5m simulation), or test (DhanHQ API check)'
+        description: 'Execution Mode: backtest1y (1-Year All 221 F&O), backtest60d, live, or test'
         required: true
-        default: 'test'
+        default: 'backtest1y'
         type: choice
         options:
-          - 'test'
+          - 'backtest1y'
           - 'backtest60d'
           - 'live'
+          - 'test'
+      daily_cap_mode:
+        description: 'Strict Daily Limit: 1L_DAILY_CAP (Rs 1L/day), MAX_5_DAILY (5 entries/day), or MAX_10_DAILY (10 entries/day)'
+        required: true
+        default: '1L_DAILY_CAP'
+        type: choice
+        options:
+          - '1L_DAILY_CAP'
+          - 'MAX_5_DAILY'
+          - 'MAX_10_DAILY'
 
 permissions:
   contents: write
@@ -40,13 +49,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run DhanHQ Official Feed Paper Trader / 60-Day Backtest
+      - name: Run DhanHQ Official Feed Paper Trader / Backtest
         env:
           DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
           DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           RUN_MODE: ${{ github.event.inputs.run_mode || 'live' }}
+          DAILY_CAP_MODE: ${{ github.event.inputs.daily_cap_mode || '1L_DAILY_CAP' }}
         run: python dhan_paper_trader.py
 
       - name: Commit Paper State & Daily Excel Reports
