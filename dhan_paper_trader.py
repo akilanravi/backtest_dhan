@@ -1305,6 +1305,19 @@ def save_paper_state(state: dict):
 # ==========================================
 # 8. MAIN ENTRYPOINT (DHANHQ LIVE / 60-DAY BACKTEST / TEST)
 # ==========================================
+def build_nifty_regime_df(inst_map: dict, days_back: int) -> pd.DataFrame:
+    """Fetches NIFTY 50 5m candles to determine broad market regime (above/below VWAP & Supertrend)."""
+    if not USE_NIFTY_REGIME or "NIFTY" not in inst_map:
+        return pd.DataFrame()
+    df_n = fetch_dhan_intraday_5m(inst_map["NIFTY"], days_back=days_back)
+    if df_n.empty:
+        return pd.DataFrame()
+    df_n = prepare_symbol_df(df_n)
+    df_n["nifty_bull"] = (df_n["close"] > df_n["vwap"]) | (df_n["st_dir"] == -1)
+    df_n["nifty_bear"] = (df_n["close"] < df_n["vwap"]) | (df_n["st_dir"] == 1)
+    return df_n[["datetime", "nifty_bull", "nifty_bear"]].sort_values("datetime").reset_index(drop=True)
+
+
 def main():
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
@@ -1327,18 +1340,6 @@ def main():
             f"💰 <b>Capital Cap:</b> Strict Daily Mode ({DAILY_CAP_MODE}) @ ₹{CAPITAL_PER_TRADE:,.0f} (Exact Lot Size + NSE Brokerage & Taxes)",
         ]))
         return
-
-def build_nifty_regime_df(inst_map: dict, days_back: int) -> pd.DataFrame:
-    """Fetches NIFTY 50 5m candles to determine broad market regime (above/below VWAP & Supertrend)."""
-    if not USE_NIFTY_REGIME or "NIFTY" not in inst_map:
-        return pd.DataFrame()
-    df_n = fetch_dhan_intraday_5m(inst_map["NIFTY"], days_back=days_back)
-    if df_n.empty:
-        return pd.DataFrame()
-    df_n = prepare_symbol_df(df_n)
-    df_n["nifty_bull"] = (df_n["close"] > df_n["vwap"]) | (df_n["st_dir"] == -1)
-    df_n["nifty_bear"] = (df_n["close"] < df_n["vwap"]) | (df_n["st_dir"] == 1)
-    return df_n[["datetime", "nifty_bull", "nifty_bear"]].sort_values("datetime").reset_index(drop=True)
 
     if RUN_MODE in ("backtest60d", "backtest1y"):
         days_req = 365 if RUN_MODE == "backtest1y" else 60
