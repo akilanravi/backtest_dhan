@@ -1,1 +1,61 @@
+name: DhanHQ Live Paper Trading & 60-Day Backtest (All 221 F&O)
 
+on:
+  schedule:
+    # Runs every 5 minutes during NSE market hours (09:25 to 15:20 IST = 03:55 to 09:50 UTC), Monday to Friday
+    - cron: '55 3 * * 1-5'
+    - cron: '*/5 4-8 * * 1-5'
+    - cron: '0-50/5 9 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: 'Execution Mode: live (real-time DhanHQ paper trade), backtest60d (60-day NSE 5m simulation), or test (DhanHQ API check)'
+        required: true
+        default: 'test'
+        type: choice
+        options:
+          - 'test'
+          - 'backtest60d'
+          - 'live'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dhan-paper-trader-main
+  cancel-in-progress: false
+
+jobs:
+  dhan-paper-trade:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run DhanHQ Official Feed Paper Trader / 60-Day Backtest
+        env:
+          DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+          DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'live' }}
+        run: python dhan_paper_trader.py
+
+      - name: Commit Paper State & Daily Excel Reports
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add paper_state.json reports/
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update DhanHQ paper trades and Excel P&L report [skip ci]"
+            git pull --rebase origin main
+            git push
+          fi
