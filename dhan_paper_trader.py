@@ -35,6 +35,8 @@ CAPITAL_PER_TRADE    = 20000.0   # Rs 20,000 per option slot (5 slots from Rs 1,
 DAILY_CAP_MODE       = os.environ.get("DAILY_CAP_MODE", "1L_DAILY_CAP").strip().upper()  # "1L_DAILY_CAP", "MAX_5_DAILY", "MAX_10_DAILY"
 MAX_DAILY_BUDGET     = 100000.0  # Strict Rs 1,00,000 max total capital deployed per day
 MAX_TRADES_PER_DAY   = 2
+FIRST_ENTRY_HOUR     = 9
+FIRST_ENTRY_MIN      = 40
 LAST_ENTRY_HOUR      = 14
 LAST_ENTRY_MIN       = 15
 EOD_HOUR, EOD_MIN    = 15, 15
@@ -697,7 +699,7 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
 
         hr, mn = dt.hour, dt.minute
         mins_day = hr * 60 + mn
-        in_entry_time = (565 <= mins_day <= (LAST_ENTRY_HOUR * 60 + LAST_ENTRY_MIN))
+        in_entry_time = ((FIRST_ENTRY_HOUR * 60 + FIRST_ENTRY_MIN) <= mins_day <= (LAST_ENTRY_HOUR * 60 + LAST_ENTRY_MIN))
         is_eod_bar    = (hr == EOD_HOUR and mn >= EOD_MIN) or (hr > EOD_HOUR)
 
         # ------------------------------------------
