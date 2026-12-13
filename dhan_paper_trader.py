@@ -32,7 +32,8 @@ REPORTS_DIR        = Path("reports")
 REPORTS_DIR.mkdir(exist_ok=True)
 
 CAPITAL_PER_TRADE    = 20000.0   # Rs 20,000 per option slot (5 slots from Rs 1,00,000)
-MAX_CONCURRENT_SLOTS = 5         # Strict 5-slot cap matching Rs 1,00,000 capital
+DAILY_CAP_MODE       = os.environ.get("DAILY_CAP_MODE", "1L_DAILY_CAP").strip().upper()  # "1L_DAILY_CAP", "MAX_5_DAILY", "MAX_10_DAILY"
+MAX_DAILY_BUDGET     = 100000.0  # Strict Rs 1,00,000 max total capital deployed per day
 MAX_TRADES_PER_DAY   = 2
 LAST_ENTRY_HOUR      = 14
 LAST_ENTRY_MIN       = 15
@@ -65,7 +66,7 @@ FLIP_MAX_BARS      = 6
 FLIP_TOUCH_TOL     = 0.15
 SWING_LEN          = 5
 BOX_EXTEND         = 35
-ATR_SL_MULT        = 0.5
+ATR_SL_MULT        = 0.75
 
 # Post-Target Trailing Parameters
 TRAIL_AFTER_TGT    = True
@@ -641,7 +642,7 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
     tp_reached, is_trailing, peak_px = False, False, np.nan
     entry_dt, entry_iv, entry_setup, entry_side = None, 0.24, "", ""
     entry_bar_idx = -1
-    entry_at_open = True
+    entry_at_open = False
     daily_trades = 0
     cur_day = None
 
@@ -765,8 +766,8 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                         if entry_setup == "FLIP50":
                             flip_up_used = True
                         sl_px         = min(float(lows[i - 1]), float(lows[i - 2])) - buf
-                        entry_at_open = True
-                    if sl_px >= entry_px or (entry_px - sl_px) > (atr_ref * 1.5):
+                        entry_at_open = False
+                    if sl_px >= entry_px or (entry_px - sl_px) > (atr_ref * 1.75):
                         sl_px = entry_px - (atr_ref * 1.2)
                     tp_px         = entry_px * (1.0 + tgt_pct / 100.0)
                     tp_reached    = False
@@ -793,8 +794,8 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                         if entry_setup == "FLIP50":
                             flip_dn_used = True
                         sl_px         = max(float(highs[i - 1]), float(highs[i - 2])) + buf
-                        entry_at_open = True
-                    if sl_px <= entry_px or (sl_px - entry_px) > (atr_ref * 1.5):
+                        entry_at_open = False
+                    if sl_px <= entry_px or (sl_px - entry_px) > (atr_ref * 1.75):
                         sl_px = entry_px + (atr_ref * 1.2)
                     tp_px         = entry_px * (1.0 - tgt_pct / 100.0)
                     tp_reached    = False
@@ -950,20 +951,37 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
     return completed_trades
 
 
-def apply_5_slot_portfolio_cap(trades: list, max_slots: int = MAX_CONCURRENT_SLOTS) -> list:
+def apply_strict_daily_cap(trades: list, mode: str = DAILY_CAP_MODE) -> list:
+    """
+    Enforces strict daily investment / entry limits (no same-day recycling of closed capital):
+      - 1L_DAILY_CAP : Cumulative Capital_Used <= Rs 1,00,000 per day
+      - MAX_5_DAILY  : Max 5 entries total per day
+      - MAX_10_DAILY : Max 10 entries total per day
+    """
     if not trades:
         return []
     df_t = pd.DataFrame(trades)
     df_t["_ent"] = pd.to_datetime(df_t["Date"] + " " + df_t["Entry_Time"])
-    df_t["_ext"] = pd.to_datetime(df_t["Date"] + " " + df_t["Exit_Time"])
-    df_t = df_t.sort_values(["_ent", "Symbol"]).reset_index(drop=True)
-    active_ends = []
+    df_t = df_t.sort_values(["Date", "_ent", "Symbol"]).reset_index(drop=True)
     kept = []
-    for _, row in df_t.iterrows():
-        active_ends = [t_end for t_end in active_ends if t_end > row["_ent"]]
-        if len(active_ends) < max_slots:
-            active_ends.append(row["_ext"])
-            kept.append(row.drop(["_ent", "_ext"]).to_dict())
+    for _, grp in df_t.groupby("Date", sort=True):
+        cum_cap = 0.0
+        cnt = 0
+        for _, row in grp.iterrows():
+            cap = float(row["Capital_Used"])
+            if mode == "MAX_5_DAILY":
+                if cnt < 5:
+                    cnt += 1
+                    kept.append(row.drop(["_ent"]).to_dict())
+            elif mode == "MAX_10_DAILY":
+                if cnt < 10:
+                    cnt += 1
+                    kept.append(row.drop(["_ent"]).to_dict())
+            else:  # 1L_DAILY_CAP
+                if cum_cap + cap <= MAX_DAILY_BUDGET:
+                    cum_cap += cap
+                    cnt += 1
+                    kept.append(row.drop(["_ent"]).to_dict())
     return kept
 
 
@@ -993,7 +1011,7 @@ def generate_styled_excel(trades_list: list, filepath: Path, report_title: str):
     ws1.views.sheetView[0].showGridLines = True
     ws1["A1"] = report_title
     ws1["A1"].font = title_font
-    ws1["A2"] = f"Official DhanHQ NSE Data | Max {MAX_CONCURRENT_SLOTS} Concurrent Slots (Rs {CAPITAL_PER_TRADE:,.0f}/slot) | Exact Lot Size + NSE Brokerage & Taxes"
+    ws1["A2"] = f"Official DhanHQ NSE Data | Strict Daily Mode: {DAILY_CAP_MODE} (Rs {CAPITAL_PER_TRADE:,.0f}/slot) | Exact Lot Size + NSE Brokerage & Taxes"
     ws1["A2"].font = Font(name="Calibri", size=10, italic=True, color="595959")
 
     if df.empty:
@@ -1181,7 +1199,7 @@ def main():
             f"📡 <b>DhanHQ 5m Feed:</b> {'✅ Connected (' + str(len(sample_df)) + ' bars)' if not sample_df.empty else '❌ Token Expired'}",
             f"⛓ <b>Live Option Chain:</b> {'✅ Connected (ATM Strike: ' + str(oc_sample.get('ATM', {}).get('strike')) + ' @ ₹' + str(oc_sample.get('ATM', {}).get('ltp')) + ')' if oc_sample else '⚠️ Market Closed / Unavailable'}",
             f"📋 <b>Watchlist:</b> {len(inst_map)}/{len(WATCHLIST)} Official NSE Symbols Mapped",
-            f"💰 <b>Capital Cap:</b> {MAX_CONCURRENT_SLOTS} Concurrent Slots × ₹{CAPITAL_PER_TRADE:,.0f} (Exact Lot Size + NSE Brokerage & Taxes)",
+            f"💰 <b>Capital Cap:</b> Strict Daily Mode ({DAILY_CAP_MODE}) @ ₹{CAPITAL_PER_TRADE:,.0f} (Exact Lot Size + NSE Brokerage & Taxes)",
         ]))
         return
 
@@ -1196,16 +1214,16 @@ def main():
                 print(f"[PROGRESS] Simulated {idx_s}/{len(inst_map)} symbols...")
             time.sleep(0.25)
 
-        all_trades = apply_5_slot_portfolio_cap(all_trades, MAX_CONCURRENT_SLOTS)
+        all_trades = apply_strict_daily_cap(all_trades, DAILY_CAP_MODE)
         out_xlsx = REPORTS_DIR / f"Dhan_Backtest_60D_Options_PnL_{today_str}.xlsx"
-        generate_styled_excel(all_trades, out_xlsx, f"DhanHQ Official 60-Day Options Backtest (5-Slot Rs 1L Cap) — {today_str}")
+        generate_styled_excel(all_trades, out_xlsx, f"DhanHQ Official 60-Day Options Backtest ({DAILY_CAP_MODE}) — {today_str}")
         if all_trades:
             df_t = pd.DataFrame(all_trades)
             net_rs = df_t["Net_PnL_Rs"].sum()
             win_rt = (df_t["Net_PnL_Rs"] > 0).mean() * 100
             send_telegram("\n".join([
                 "📊 <b>DhanHQ Official 60-Day Options Backtest Complete</b>",
-                f"📈 <b>Executed Trades (5-Slot Cap):</b> {len(df_t)} | <b>Win Rate:</b> {win_rt:.1f}%",
+                f"📈 <b>Executed Trades ({DAILY_CAP_MODE}):</b> {len(df_t)} | <b>Win Rate:</b> {win_rt:.1f}%",
                 f"💰 <b>Net P&L (After Brokerage & NSE Taxes):</b> ₹{net_rs:,.2f}",
                 f"📁 <b>Excel Saved:</b> <code>{out_xlsx}</code>",
             ]))
@@ -1230,7 +1248,7 @@ def main():
         todays_trades.extend(t_list)
         time.sleep(0.22)
 
-    todays_trades = apply_5_slot_portfolio_cap(todays_trades, MAX_CONCURRENT_SLOTS)
+    todays_trades = apply_strict_daily_cap(todays_trades, DAILY_CAP_MODE)
 
     for tr in todays_trades:
         key = f"{today_str}_{tr['Symbol']}_{tr['Side']}_{tr['Entry_Time']}_{tr['Exit_Time']}"
@@ -1246,7 +1264,7 @@ def main():
             ]))
 
     daily_xlsx = REPORTS_DIR / f"Dhan_Paper_PnL_{today_str}.xlsx"
-    generate_styled_excel(todays_trades, daily_xlsx, f"DhanHQ Daily Paper Trading Options P&L (5-Slot Rs 1L Cap) — {today_str}")
+    generate_styled_excel(todays_trades, daily_xlsx, f"DhanHQ Daily Paper Trading Options P&L ({DAILY_CAP_MODE}) — {today_str}")
     save_paper_state(state)
     print(f"[DHAN LIVE PAPER] Completed. Today's closed paper trades: {len(todays_trades)}")
 
