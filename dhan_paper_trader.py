@@ -75,13 +75,13 @@ ATR_SL_MULT        = 0.75
 USE_RSI_FILTER     = True
 RSI_LEN            = 14
 RSI_CE_MIN         = 55.0
-RSI_CE_MAX         = 72.0
-RSI_PE_MIN         = 28.0
+RSI_CE_MAX         = 78.0
+RSI_PE_MIN         = 22.0
 RSI_PE_MAX         = 45.0
 
 USE_EMA20_FILTER   = True
 EMA20_LEN          = 20
-EMA20_MAX_ATR_DIST = 2.0
+EMA20_MAX_ATR_DIST = 2.8
 
 USE_NIFTY_REGIME   = True
 
@@ -963,7 +963,7 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                     gain_pct = ((float(highs[i]) - entry_px) / entry_px) * 100.0
                     if gain_pct >= TRAIL_ACT_PCT:
                         is_trailing = True
-                        if BE_LOCK:
+                        if BE_LOCK and gain_pct >= max(0.42, tgt_pct * 0.75):
                             sl_px = max(sl_px, entry_px * (1.0 + BE_LOCK_PCT / 100.0))
                         sl_px = max(sl_px, float(closes[i]) - float(atrs[i]) * ATR_TRAIL_MUL)
 
@@ -1034,7 +1034,7 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                     gain_pct = ((entry_px - float(lows[i])) / entry_px) * 100.0
                     if gain_pct >= TRAIL_ACT_PCT:
                         is_trailing = True
-                        if BE_LOCK:
+                        if BE_LOCK and gain_pct >= max(0.42, tgt_pct * 0.75):
                             sl_px = min(sl_px, entry_px * (1.0 - BE_LOCK_PCT / 100.0))
                         sl_px = min(sl_px, float(closes[i]) + float(atrs[i]) * ATR_TRAIL_MUL)
 
@@ -1052,7 +1052,9 @@ def apply_strict_daily_cap(trades: list, mode: str = DAILY_CAP_MODE) -> list:
         return []
     df_t = pd.DataFrame(trades)
     df_t["_ent"] = pd.to_datetime(df_t["Date"] + " " + df_t["Entry_Time"])
-    df_t = df_t.sort_values(["Date", "_ent", "Symbol"]).reset_index(drop=True)
+    setup_prio = {"FLIP50": 0, "RETEST": 1, "SMC OB": 2}
+    df_t["_prio"] = df_t["Setup"].map(setup_prio).fillna(3)
+    df_t = df_t.sort_values(["Date", "_ent", "_prio", "Symbol"]).reset_index(drop=True)
     kept = []
     for _, grp in df_t.groupby("Date", sort=True):
         cum_cap = 0.0
@@ -1062,16 +1064,16 @@ def apply_strict_daily_cap(trades: list, mode: str = DAILY_CAP_MODE) -> list:
             if mode == "MAX_5_DAILY":
                 if cnt < 5:
                     cnt += 1
-                    kept.append(row.drop(["_ent"]).to_dict())
+                    kept.append(row.drop(["_ent", "_prio"]).to_dict())
             elif mode == "MAX_10_DAILY":
                 if cnt < 10:
                     cnt += 1
-                    kept.append(row.drop(["_ent"]).to_dict())
+                    kept.append(row.drop(["_ent", "_prio"]).to_dict())
             else:  # 1L_DAILY_CAP
                 if cum_cap + cap <= MAX_DAILY_BUDGET:
                     cum_cap += cap
                     cnt += 1
-                    kept.append(row.drop(["_ent"]).to_dict())
+                    kept.append(row.drop(["_ent", "_prio"]).to_dict())
     return kept
 
 
