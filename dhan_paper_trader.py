@@ -71,7 +71,23 @@ SWING_LEN          = 5
 BOX_EXTEND         = 35
 ATR_SL_MULT        = 0.75
 
-# Post-Target Trailing Parameters
+# Anti-Stop-Loss Confirmation Shields
+USE_RSI_FILTER     = True
+RSI_LEN            = 14
+RSI_CE_MIN         = 55.0
+RSI_CE_MAX         = 72.0
+RSI_PE_MIN         = 28.0
+RSI_PE_MAX         = 45.0
+
+USE_EMA20_FILTER   = True
+EMA20_LEN          = 20
+EMA20_MAX_ATR_DIST = 2.0
+
+USE_NIFTY_REGIME   = True
+
+# Post-Target Trailing & Breakeven Lock Parameters
+BE_LOCK            = True
+BE_LOCK_PCT        = 0.05
 TRAIL_AFTER_TGT    = True
 POST_TGT_LOCK_FRAC = 0.50
 POST_TGT_MUL       = 1.0
@@ -557,6 +573,16 @@ def calc_adx(high: pd.Series, low: pd.Series, close: pd.Series, length: int):
     return di_plus, di_minus, adx
 
 
+def calc_rsi(close: pd.Series, length: int = 14) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = wilder_rma(gain, length)
+    avg_loss = wilder_rma(loss, length)
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
 def prepare_symbol_df(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy().sort_values("datetime").reset_index(drop=True)
     df["date"] = df["datetime"].dt.date
@@ -578,6 +604,8 @@ def prepare_symbol_df(df: pd.DataFrame) -> pd.DataFrame:
     df["atr1"] = tr1
     df["atr"]  = wilder_rma(tr1, 14)
     df["di_plus"], df["di_minus"], df["adx"] = calc_adx(df["high"], df["low"], df["close"], ADX_LEN)
+    df["rsi"] = calc_rsi(df["close"], RSI_LEN)
+    df["ema20"] = df["close"].ewm(span=EMA20_LEN, adjust=False).mean()
     df["st_val"], df["st_dir"] = calc_supertrend(df["high"], df["low"], df["close"], ST_PERIOD, ST_FACTOR)
 
     log_ret = np.log(df["close"] / df["close"].shift(1))
@@ -619,13 +647,18 @@ def prepare_symbol_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, target_date=None, live_oc_cache: dict = None) -> list:
+def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, target_date=None, live_oc_cache: dict = None, nifty_regime_df: pd.DataFrame = None) -> list:
     """
     Runs 1:1 synchronized bar-by-bar simulation matching 1_Master_Strategy_Plus_Box5.pine.
     """
     df = prepare_symbol_df(df_raw)
     if len(df) < 40:
         return []
+    if nifty_regime_df is not None and not nifty_regime_df.empty and sym != "NIFTY":
+        df = pd.merge_asof(df, nifty_regime_df[["datetime", "nifty_bull", "nifty_bear"]], on="datetime", direction="backward")
+    else:
+        df["nifty_bull"] = True
+        df["nifty_bear"] = True
 
     tier_name, tgt_pct, rec_strike = get_symbol_tier_info(sym)
     lot_size = int(inst_info.get("lotSize", 1))
@@ -640,6 +673,10 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
     st_v   = df["st_val"].to_numpy()
     st_d   = df["st_dir"].to_numpy()
     adxs   = df["adx"].to_numpy()
+    rsis   = df["rsi"].to_numpy()
+    ema20s = df["ema20"].to_numpy()
+    n_bull = df["nifty_bull"].fillna(True).to_numpy()
+    n_bear = df["nifty_bear"].fillna(True).to_numpy()
     dip    = df["di_plus"].to_numpy()
     dim    = df["di_minus"].to_numpy()
     vwaps  = df["vwap"].to_numpy()
@@ -756,6 +793,28 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                 vwap_ce  = closes[i - 1] > vwaps[i - 1]
                 vwap_pe  = closes[i - 1] < vwaps[i - 1]
 
+                # Anti-Stop-Loss Shields: RSI Sweet-Spot, 20 EMA Slope + Stretch Cap, NIFTY Regime
+                rsi_ce   = (not USE_RSI_FILTER) or (not np.isnan(rsis[i - 1]) and (RSI_CE_MIN <= rsis[i - 1] <= RSI_CE_MAX))
+                rsi_pe   = (not USE_RSI_FILTER) or (not np.isnan(rsis[i - 1]) and (RSI_PE_MIN <= rsis[i - 1] <= RSI_PE_MAX))
+
+                ema_ce   = (not USE_EMA20_FILTER) or (
+                    not np.isnan(ema20s[i - 1])
+                    and (closes[i - 1] > ema20s[i - 1])
+                    and (ema20s[i - 1] > ema20s[i - 2])
+                    and ((closes[i - 1] - ema20s[i - 1]) <= atrs[i - 1] * EMA20_MAX_ATR_DIST)
+                )
+                ema_pe   = (not USE_EMA20_FILTER) or (
+                    not np.isnan(ema20s[i - 1])
+                    and (closes[i - 1] < ema20s[i - 1])
+                    and (ema20s[i - 1] < ema20s[i - 2])
+                    and ((ema20s[i - 1] - closes[i - 1]) <= atrs[i - 1] * EMA20_MAX_ATR_DIST)
+                )
+
+                mkt_ce   = (not USE_NIFTY_REGIME) or bool(n_bull[i - 1])
+                mkt_pe   = (not USE_NIFTY_REGIME) or bool(n_bear[i - 1])
+                shield_ce = rsi_ce and ema_ce and mkt_ce
+                shield_pe = rsi_pe and ema_pe and mkt_pe
+
                 # 1. RETEST
                 c1_rng  = highs[i - 2] - lows[i - 2]
                 c1_body = abs(closes[i - 2] - opens[i - 2])
@@ -764,18 +823,18 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                 imp_ce  = (closes[i - 2] > opens[i - 2]) and (closes[i - 2] > st_v[i - 2]) and (c1_body >= atrs[i - 2] * C1_MIN_ATR) and (c1_body >= c1_rng * C1_BODY_RATIO) and vol_ok
                 imp_pe  = (closes[i - 2] < opens[i - 2]) and (closes[i - 2] < st_v[i - 2]) and (c1_body >= atrs[i - 2] * C1_MIN_ATR) and (c1_body >= c1_rng * C1_BODY_RATIO) and vol_ok
 
-                ret_ce  = imp_ce and (closes[i - 1] >= c1_mid) and (lows[i - 1] >= lows[i - 2]) and (st_d[i - 1] == -1) and cpr_ce and vwap_ce and adx_ce and (not is_choppy_mkt) and htf_bull
-                ret_pe  = imp_pe and (closes[i - 1] <= c1_mid) and (highs[i - 1] <= highs[i - 2]) and (st_d[i - 1] == 1)  and cpr_pe and vwap_pe and adx_pe and (not is_choppy_mkt) and htf_bear
+                ret_ce  = imp_ce and (closes[i - 1] >= c1_mid) and (lows[i - 1] >= lows[i - 2]) and (st_d[i - 1] == -1) and cpr_ce and vwap_ce and adx_ce and (not is_choppy_mkt) and htf_bull and shield_ce
+                ret_pe  = imp_pe and (closes[i - 1] <= c1_mid) and (highs[i - 1] <= highs[i - 2]) and (st_d[i - 1] == 1)  and cpr_pe and vwap_pe and adx_pe and (not is_choppy_mkt) and htf_bear and shield_pe
 
                 # 2. SMC OB (fills on bar close in Pine -> checked on bar i close, exits start on i+1)
-                ob_ce   = (not bull_ob_used) and (not np.isnan(bull_ob_top)) and (i <= bull_ob_exp) and (lows[i] <= bull_ob_top) and (closes[i] > bull_ob_bot) and (closes[i] > opens[i]) and (st_d[i] == -1) and (closes[i] > vwaps[i]) and adx_ce and cpr_ce and (not is_choppy_mkt) and htf_bull
-                ob_pe   = (not bear_ob_used) and (not np.isnan(bear_ob_top)) and (i <= bear_ob_exp) and (highs[i] >= bear_ob_bot) and (closes[i] < bear_ob_top) and (closes[i] < opens[i]) and (st_d[i] == 1)  and (closes[i] < vwaps[i]) and adx_pe and cpr_pe and (not is_choppy_mkt) and htf_bear
+                ob_ce   = (not bull_ob_used) and (not np.isnan(bull_ob_top)) and (i <= bull_ob_exp) and (lows[i] <= bull_ob_top) and (closes[i] > bull_ob_bot) and (closes[i] > opens[i]) and (st_d[i] == -1) and (closes[i] > vwaps[i]) and adx_ce and cpr_ce and (not is_choppy_mkt) and htf_bull and shield_ce
+                ob_pe   = (not bear_ob_used) and (not np.isnan(bear_ob_top)) and (i <= bear_ob_exp) and (highs[i] >= bear_ob_bot) and (closes[i] < bear_ob_top) and (closes[i] < opens[i]) and (st_d[i] == 1)  and (closes[i] < vwaps[i]) and adx_pe and cpr_pe and (not is_choppy_mkt) and htf_bear and shield_pe
 
                 # 3. FLIP50
                 age_up  = (i - 1) - flip_bar_up
                 age_dn  = (i - 1) - flip_bar_dn
-                flp_ce  = USE_FLIP_50 and (not flip_up_used) and (not flip_up_broke) and (FLIP_MIN_BARS <= age_up <= FLIP_MAX_BARS) and (st_d[i - 1] == -1) and (lows[i - 1] <= flip_mid_up + atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] > flip_mid_up) and (closes[i - 1] > opens[i - 1]) and cpr_ce and vwap_ce and (dip[i - 1] > dim[i - 1]) and (not is_choppy_flip) and htf_bull
-                flp_pe  = USE_FLIP_50 and (not flip_dn_used) and (not flip_dn_broke) and (FLIP_MIN_BARS <= age_dn <= FLIP_MAX_BARS) and (st_d[i - 1] == 1)  and (highs[i - 1] >= flip_mid_dn - atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] < flip_mid_dn) and (closes[i - 1] < opens[i - 1]) and cpr_pe and vwap_pe and (dim[i - 1] > dip[i - 1]) and (not is_choppy_flip) and htf_bear
+                flp_ce  = USE_FLIP_50 and (not flip_up_used) and (not flip_up_broke) and (FLIP_MIN_BARS <= age_up <= FLIP_MAX_BARS) and (st_d[i - 1] == -1) and (lows[i - 1] <= flip_mid_up + atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] > flip_mid_up) and (closes[i - 1] > opens[i - 1]) and cpr_ce and vwap_ce and (dip[i - 1] > dim[i - 1]) and (not is_choppy_flip) and htf_bull and shield_ce
+                flp_pe  = USE_FLIP_50 and (not flip_dn_used) and (not flip_dn_broke) and (FLIP_MIN_BARS <= age_dn <= FLIP_MAX_BARS) and (st_d[i - 1] == 1)  and (highs[i - 1] >= flip_mid_dn - atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] < flip_mid_dn) and (closes[i - 1] < opens[i - 1]) and cpr_pe and vwap_pe and (dim[i - 1] > dip[i - 1]) and (not is_choppy_flip) and htf_bear and shield_pe
 
                 if ret_ce or ob_ce or flp_ce:
                     is_ob = (not ret_ce) and ob_ce
@@ -904,6 +963,8 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                     gain_pct = ((float(highs[i]) - entry_px) / entry_px) * 100.0
                     if gain_pct >= TRAIL_ACT_PCT:
                         is_trailing = True
+                        if BE_LOCK:
+                            sl_px = max(sl_px, entry_px * (1.0 + BE_LOCK_PCT / 100.0))
                         sl_px = max(sl_px, float(closes[i]) - float(atrs[i]) * ATR_TRAIL_MUL)
 
         elif trade_state == -1 and exit_window:
@@ -973,6 +1034,8 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                     gain_pct = ((entry_px - float(lows[i])) / entry_px) * 100.0
                     if gain_pct >= TRAIL_ACT_PCT:
                         is_trailing = True
+                        if BE_LOCK:
+                            sl_px = min(sl_px, entry_px * (1.0 - BE_LOCK_PCT / 100.0))
                         sl_px = min(sl_px, float(closes[i]) + float(atrs[i]) * ATR_TRAIL_MUL)
 
     return completed_trades
@@ -1265,9 +1328,22 @@ def main():
         ]))
         return
 
+def build_nifty_regime_df(inst_map: dict, days_back: int) -> pd.DataFrame:
+    """Fetches NIFTY 50 5m candles to determine broad market regime (above/below VWAP & Supertrend)."""
+    if not USE_NIFTY_REGIME or "NIFTY" not in inst_map:
+        return pd.DataFrame()
+    df_n = fetch_dhan_intraday_5m(inst_map["NIFTY"], days_back=days_back)
+    if df_n.empty:
+        return pd.DataFrame()
+    df_n = prepare_symbol_df(df_n)
+    df_n["nifty_bull"] = (df_n["close"] > df_n["vwap"]) | (df_n["st_dir"] == -1)
+    df_n["nifty_bear"] = (df_n["close"] < df_n["vwap"]) | (df_n["st_dir"] == 1)
+    return df_n[["datetime", "nifty_bull", "nifty_bear"]].sort_values("datetime").reset_index(drop=True)
+
     if RUN_MODE in ("backtest60d", "backtest1y"):
         days_req = 365 if RUN_MODE == "backtest1y" else 60
         tag_lbl  = "1Y" if RUN_MODE == "backtest1y" else "60D"
+        nifty_reg = build_nifty_regime_df(inst_map, days_req)
         raw_all_trades = []
 
         def _bt_worker(item):
@@ -1276,7 +1352,7 @@ def main():
             df_s = fetch_dhan_intraday_5m(s_info, days_back=days_req)
             if df_s.empty:
                 return []
-            return run_symbol_simulation(s_name, df_s, s_info, target_date=None)
+            return run_symbol_simulation(s_name, df_s, s_info, target_date=None, nifty_regime_df=nifty_reg)
 
         done_cnt = 0
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -1320,6 +1396,7 @@ def main():
 
     state = load_paper_state(today_str)
     today_date = now_ist.date()
+    nifty_reg_live = build_nifty_regime_df(inst_map, 5)
     todays_trades = []
     live_oc_cache = {}
 
@@ -1328,7 +1405,7 @@ def main():
         df_s = fetch_dhan_intraday_5m(info, days_back=5)
         if df_s.empty:
             continue
-        t_list = run_symbol_simulation(sym, df_s, info, target_date=today_date, live_oc_cache=live_oc_cache)
+        t_list = run_symbol_simulation(sym, df_s, info, target_date=today_date, live_oc_cache=live_oc_cache, nifty_regime_df=nifty_reg_live)
         todays_trades.extend(t_list)
         time.sleep(0.22)
 
