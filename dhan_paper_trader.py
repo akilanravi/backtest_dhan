@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -271,30 +272,23 @@ def load_dhan_instrument_map(symbols: list) -> dict:
     return inst_map
 
 
-def fetch_dhan_intraday_5m(inst_info: dict, days_back: int = 60) -> pd.DataFrame:
-    """
-    Fetches official NSE 5-minute OHLCV candles from DhanHQ v2 (/v2/charts/intraday).
-    Matches tradingcharts.co / Dhan chart candles 1:1.
-    """
-    now_ist = datetime.now(IST)
-    from_dt = (now_ist - timedelta(days=days_back)).strftime("%Y-%m-%d")
-    to_dt   = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
-
+def _fetch_dhan_single_window(inst_info: dict, from_str: str, to_str: str) -> pd.DataFrame:
+    """Fetches a single <= 90-day window of 5m candles from DhanHQ v2 (/v2/charts/intraday)."""
     payload = {
         "securityId": str(inst_info["securityId"]),
         "exchangeSegment": inst_info["exchangeSegment"],
         "instrument": inst_info["instrument"],
         "interval": "5",
         "oi": False,
-        "fromDate": from_dt,
-        "toDate": to_dt,
+        "fromDate": from_str,
+        "toDate": to_str,
     }
     try:
         r = None
-        for attempt in range(3):
-            r = requests.post(f"{DHAN_BASE_URL}/charts/intraday", headers=dhan_headers(), json=payload, timeout=20)
+        for attempt in range(4):
+            r = requests.post(f"{DHAN_BASE_URL}/charts/intraday", headers=dhan_headers(), json=payload, timeout=25)
             if r.status_code == 429:
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(1.2 * (attempt + 1))
                 continue
             break
         if r is None or r.status_code != 200:
@@ -312,9 +306,40 @@ def fetch_dhan_intraday_5m(inst_info: dict, days_back: int = 60) -> pd.DataFrame
             "close": np.array(data["close"], dtype=float),
             "volume": np.array(data.get("volume", [0] * len(ts)), dtype=float),
         })
-        return df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+        return df.dropna(subset=["open", "high", "low", "close"])
     except Exception:
         return pd.DataFrame()
+
+
+def fetch_dhan_intraday_5m(inst_info: dict, days_back: int = 60) -> pd.DataFrame:
+    """
+    Fetches official NSE 5-minute OHLCV candles from DhanHQ v2 (/v2/charts/intraday).
+    Automatically splits requests > 85 days into sequential 85-day chunks (since DhanHQ v2
+    caps each single intraday poll at 90 days while storing up to 5 years of 5m history).
+    """
+    now_ist = datetime.now(IST)
+    end_dt  = now_ist + timedelta(days=1)
+    start_dt = now_ist - timedelta(days=days_back)
+
+    if days_back <= 85:
+        df = _fetch_dhan_single_window(inst_info, start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d"))
+        return df.reset_index(drop=True)
+
+    frames = []
+    cur_start = start_dt
+    while cur_start < end_dt:
+        cur_end = min(cur_start + timedelta(days=85), end_dt)
+        chunk_df = _fetch_dhan_single_window(inst_info, cur_start.strftime("%Y-%m-%d"), cur_end.strftime("%Y-%m-%d"))
+        if not chunk_df.empty:
+            frames.append(chunk_df)
+        cur_start = cur_end
+        time.sleep(0.22)
+
+    if not frames:
+        return pd.DataFrame()
+    combined = pd.concat(frames, ignore_index=True)
+    combined = combined.drop_duplicates(subset=["datetime"]).sort_values("datetime").reset_index(drop=True)
+    return combined
 
 
 def fetch_live_dhan_option_chain(inst_info: dict, side: str) -> dict:
@@ -1134,7 +1159,42 @@ def generate_styled_excel(trades_list: list, filepath: Path, report_title: str):
             if isinstance(cell.value, float):
                 cell.number_format = "#,##0.00"
 
-    for ws in [ws1, ws2, ws3]:
+    # --- TAB 4: MONTHLY BREAKDOWN ---
+    ws4 = wb.create_sheet("4_Monthly_Breakdown")
+    ws4.views.sheetView[0].showGridLines = True
+    df["Month"] = df["Date"].astype(str).str.slice(0, 7)
+    m_grp = df.groupby("Month").agg(
+        Trading_Days=("Date", "nunique"),
+        Trades=("Net_PnL_Rs", "count"),
+        Wins=("Net_PnL_Rs", lambda x: int((x > 0).sum())),
+        Avg_Daily_Cap=("Capital_Used", lambda x: round(x.sum() / max(df.loc[x.index, "Date"].nunique(), 1), 2)),
+        Gross_PnL_Rs=("Gross_PnL_Rs", "sum"),
+        Total_Cost_Rs=("Total_Cost_Rs", "sum"),
+        Net_ATM_Rs=("Net_PnL_Rs", "sum"),
+        Net_ITM_Rs=("ITM_Net_PnL_Rs", "sum"),
+        Net_OTM_Rs=("OTM_Net_PnL_Rs", "sum"),
+    ).reset_index().sort_values("Month")
+    m_grp["Win_Rate_%"] = (m_grp["Wins"] / m_grp["Trades"] * 100).round(2)
+
+    cols_s4 = list(m_grp.columns)
+    ws4.append(cols_s4)
+    for c_i in range(1, len(cols_s4) + 1):
+        c = ws4.cell(row=1, column=c_i)
+        c.fill = hdr_fill
+        c.font = hdr_font
+
+    for r_idx, row_vals in enumerate(m_grp.itertuples(index=False), start=2):
+        ws4.append(list(row_vals))
+        for c_i in range(1, len(cols_s4) + 1):
+            cell = ws4.cell(row=r_idx, column=c_i)
+            cell.font = reg_font
+            cell.border = cell_border
+            if r_idx % 2 == 1:
+                cell.fill = zebra_fill
+            if isinstance(cell.value, float):
+                cell.number_format = "#,##0.00"
+
+    for ws in [ws1, ws2, ws3, ws4]:
         ws.freeze_panes = "A2" if ws != ws1 else "A5"
         for col in ws.columns:
             max_len = 0
@@ -1205,28 +1265,50 @@ def main():
         ]))
         return
 
-    if RUN_MODE == "backtest60d":
-        all_trades = []
-        for idx_s, (sym, info) in enumerate(inst_map.items(), 1):
-            df_s = fetch_dhan_intraday_5m(info, days_back=60)
-            if not df_s.empty:
-                t_list = run_symbol_simulation(sym, df_s, info, target_date=None)
-                all_trades.extend(t_list)
-            if idx_s % 25 == 0:
-                print(f"[PROGRESS] Simulated {idx_s}/{len(inst_map)} symbols...")
-            time.sleep(0.25)
+    if RUN_MODE in ("backtest60d", "backtest1y"):
+        days_req = 365 if RUN_MODE == "backtest1y" else 60
+        tag_lbl  = "1Y" if RUN_MODE == "backtest1y" else "60D"
+        raw_all_trades = []
 
-        all_trades = apply_strict_daily_cap(all_trades, DAILY_CAP_MODE)
-        out_xlsx = REPORTS_DIR / f"Dhan_Backtest_60D_Options_PnL_{today_str}.xlsx"
-        generate_styled_excel(all_trades, out_xlsx, f"DhanHQ Official 60-Day Options Backtest ({DAILY_CAP_MODE}) — {today_str}")
+        def _bt_worker(item):
+            s_name, s_info = item
+            time.sleep(0.25)
+            df_s = fetch_dhan_intraday_5m(s_info, days_back=days_req)
+            if df_s.empty:
+                return []
+            return run_symbol_simulation(s_name, df_s, s_info, target_date=None)
+
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(_bt_worker, kv) for kv in inst_map.items()]
+            for fut in as_completed(futures):
+                done_cnt += 1
+                raw_all_trades.extend(fut.result())
+                if done_cnt % 25 == 0 or done_cnt == len(inst_map):
+                    print(f"[PROGRESS {tag_lbl}] Simulated {done_cnt}/{len(inst_map)} symbols (Raw trades: {len(raw_all_trades)})...")
+
+        # Print comparison across all 3 daily cap conditions in logs & Telegram
+        cap_summaries = []
+        for m_cap in ["1L_DAILY_CAP", "MAX_5_DAILY", "MAX_10_DAILY"]:
+            sub_t = apply_strict_daily_cap(raw_all_trades, m_cap)
+            if sub_t:
+                df_m = pd.DataFrame(sub_t)
+                cap_summaries.append(
+                    f"• <b>{m_cap}:</b> {len(df_m)} trades | Win {(df_m['Net_PnL_Rs']>0).mean()*100:.1f}% | Net ₹{df_m['Net_PnL_Rs'].sum():,.0f}"
+                )
+
+        all_trades = apply_strict_daily_cap(raw_all_trades, DAILY_CAP_MODE)
+        out_xlsx = REPORTS_DIR / f"Dhan_Backtest_{tag_lbl}_Options_PnL_{today_str}.xlsx"
+        generate_styled_excel(all_trades, out_xlsx, f"DhanHQ Official {tag_lbl} Options Backtest ({DAILY_CAP_MODE}) — {today_str}")
         if all_trades:
             df_t = pd.DataFrame(all_trades)
             net_rs = df_t["Net_PnL_Rs"].sum()
             win_rt = (df_t["Net_PnL_Rs"] > 0).mean() * 100
             send_telegram("\n".join([
-                "📊 <b>DhanHQ Official 60-Day Options Backtest Complete</b>",
-                f"📈 <b>Executed Trades ({DAILY_CAP_MODE}):</b> {len(df_t)} | <b>Win Rate:</b> {win_rt:.1f}%",
-                f"💰 <b>Net P&L (After Brokerage & NSE Taxes):</b> ₹{net_rs:,.2f}",
+                f"📊 <b>DhanHQ Official {tag_lbl} Options Backtest Complete (All {len(inst_map)} Symbols)</b>",
+                f"📈 <b>Selected ({DAILY_CAP_MODE}):</b> {len(df_t)} trades | <b>Win Rate:</b> {win_rt:.1f}% | <b>Net P&L:</b> ₹{net_rs:,.2f}",
+                "<b>All 3 Conditions Summary:</b>",
+                *cap_summaries,
                 f"📁 <b>Excel Saved:</b> <code>{out_xlsx}</code>",
             ]))
         return
