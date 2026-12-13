@@ -1,0 +1,1203 @@
+import os
+import io
+import json
+import math
+import time
+import pytz
+import requests
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+from datetime import datetime, timedelta
+from pathlib import Path
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+# ==========================================
+# 1. CONFIGURATION & SECRETS
+# ==========================================
+DHAN_CLIENT_ID     = os.environ.get("DHAN_CLIENT_ID", "").strip()
+DHAN_ACCESS_TOKEN  = os.environ.get("DHAN_ACCESS_TOKEN", "").strip()
+TG_BOT_TOKEN       = os.environ.get("TG_BOT_TOKEN", "").strip()
+TG_CHAT_ID         = os.environ.get("TG_CHAT_ID", "").strip()
+RUN_MODE           = os.environ.get("RUN_MODE", "live").strip().lower()  # "live", "backtest60d", "test"
+
+DHAN_BASE_URL      = "https://api.dhan.co/v2"
+SCRIP_MASTER_URL   = "https://images.dhan.co/api-data/api-scrip-master.csv"
+
+IST                = pytz.timezone("Asia/Kolkata")
+STATE_FILE         = Path("paper_state.json")
+REPORTS_DIR        = Path("reports")
+REPORTS_DIR.mkdir(exist_ok=True)
+
+CAPITAL_PER_TRADE    = 20000.0   # Rs 20,000 per option slot (5 slots from Rs 1,00,000)
+MAX_CONCURRENT_SLOTS = 5         # Strict 5-slot cap matching Rs 1,00,000 capital
+MAX_TRADES_PER_DAY   = 2
+LAST_ENTRY_HOUR      = 14
+LAST_ENTRY_MIN       = 15
+EOD_HOUR, EOD_MIN    = 15, 15
+
+# Strategy Parameters (Exact 1:1 Match with 1_Master_Strategy_Plus_Box5.pine)
+ST_PERIOD          = 10
+ST_FACTOR          = 2.0
+C1_MIN_ATR         = 0.8
+C1_BODY_RATIO      = 0.55
+USE_CHOP_IDX       = True
+CHOP_LEN           = 14
+CHOP_MAX           = 50.0
+USE_ST_COOL        = True
+ST_MIN_BARS        = 6
+USE_HTF            = True
+USE_CPR_WIDTH      = True
+MAX_CPR_PCT        = 0.35
+MIN_VWAP_DIST      = 0.12
+USE_ADX            = True
+ADX_LEN            = 14
+ADX_MIN            = 22.0
+ADX_RISING         = True
+USE_VOL            = True
+VOL_MULT           = 1.1
+USE_CPR            = True
+USE_FLIP_50        = True
+FLIP_MIN_BARS      = 1
+FLIP_MAX_BARS      = 6
+FLIP_TOUCH_TOL     = 0.15
+SWING_LEN          = 5
+BOX_EXTEND         = 35
+ATR_SL_MULT        = 0.5
+
+# Post-Target Trailing Parameters
+TRAIL_AFTER_TGT    = True
+POST_TGT_LOCK_FRAC = 0.50
+POST_TGT_MUL       = 1.0
+PRE_TGT_TRAIL      = True
+ATR_TRAIL_MUL      = 1.2
+TRAIL_ACT_PCT      = 0.30
+
+# ==========================================
+# 2. SYMBOL UNIVERSE & VOLATILITY TIERS (ALL 221 F&O)
+# ==========================================
+INDEX_SECURITY_IDS = {
+    "NIFTY":     {"securityId": "13", "exchangeSegment": "IDX_I", "instrument": "INDEX", "lotSize": 75},
+    "BANKNIFTY": {"securityId": "25", "exchangeSegment": "IDX_I", "instrument": "INDEX", "lotSize": 30},
+    "FINNIFTY":  {"securityId": "27", "exchangeSegment": "IDX_I", "instrument": "INDEX", "lotSize": 65},
+}
+
+TIER_1_SYMS = {
+    "NIFTY", "BANKNIFTY", "FINNIFTY",
+    "HDFCBANK", "ICICIBANK", "KOTAKBANK", "INFY", "HCLTECH",
+    "WIPRO", "ITC", "HINDUNILVR", "BHARTIARTL", "LT",
+    "ASIANPAINT", "NTPC", "POWERGRID", "IOC", "NESTLEIND",
+    "BRITANNIA", "CIPLA", "DRREDDY", "GRASIM", "MARICO",
+    "COLPAL", "DABUR", "SBILIFE", "ICICIGI", "TATACONSUM",
+    "TORNTPHARM", "ULTRACEMCO", "PETRONET"
+}
+
+TIER_2_SYMS = {
+    "RELIANCE", "TCS", "SBIN", "M&M", "MARUTI",
+    "BAJAJ-AUTO", "BAJAJFINSV", "TITAN", "TECHM", "JSWSTEEL",
+    "TATAPOWER", "BEL", "GAIL", "ONGC", "BPCL",
+    "LUPIN", "DIVISLAB", "INDUSINDBK", "HEROMOTOCO", "TVSMOTOR",
+    "UPL", "ZYDUSLIFE", "SUNPHARMA", "ABB", "ALKEM",
+    "ASHOKLEY", "CUMMINSIND", "DMART", "HAVELLS", "HDFCAMC",
+    "HDFCLIFE", "HINDZINC", "ICICILIFE", "INDHOTEL", "IRFC",
+    "LICI", "LTM", "MUTHOOTFIN", "NHPC", "OFSS",
+    "PAGEIND", "PIDILITIND", "SHREECEM", "SOLARINDS", "360ONE"
+}
+
+TIER_4_SYMS = {
+    "ANGELONE", "MCX", "BSE", "MAZDOCK", "COCHINSHIP",
+    "BDL", "RVNL", "KPITTECH", "TATAELXSI", "KAYNES",
+    "POLICYBZR", "PAYTM", "JSWENERGY", "RBLBANK", "IDFCFIRSTB",
+    "APLAPOLLO", "BANKINDIA", "BHARATFORG", "CGPOWER", "DATAPATTNS",
+    "DELHIVERY", "FORTIS", "GLENMARK", "GMRAIRPORT", "HINDPETRO",
+    "IDEA", "INDIANB", "INOXWIND", "KEI", "KFINTECH",
+    "LODHA", "MAHABANK", "MAXHEALTH", "MPHASIS", "NBCC",
+    "PIIND", "PNBHOUSING", "SUZLON", "TIINDIA", "YESBANK"
+}
+
+WATCHLIST = [
+    "NIFTY", "BANKNIFTY", "FINNIFTY", "RECLTD", "BANDHANBNK", "BANKBARODA", "CANBK", "MCX", "HAL", "TMPV",
+    "UNIONBANK", "MOTHERSON", "PAYTM", "PFC", "JIOFIN", "TITAN", "ANGELONE", "RELIANCE", "UPL", "POLICYBZR",
+    "INDUSINDBK", "BAJAJ-AUTO", "VBL", "JINDALSTEL", "TATAPOWER", "HDFCAMC", "SWIGGY", "M&M", "BIOCON", "PREMIERENE",
+    "HEROMOTOCO", "SRF", "BHARTIARTL", "APOLLOHOSP", "LTF", "CDSL", "SBIN", "SONACOMS", "360ONE", "ABB",
+    "ABCAPITAL", "ACUTAAS", "ADANIENSOL", "ADANIENT", "ADANIGREEN", "ADANIPORTS", "ADANIPOWER", "ALKEM", "AMBER", "AMBUJACEM",
+    "ANANDRATHI", "APARINDS", "APLAPOLLO", "ASHOKLEY", "ASIANPAINT", "ASTRAL", "ATHERENERG", "AUBANK", "AUROPHARMA", "AXISBANK",
+    "BAJAJFINSV", "BAJFINANCE", "BANKINDIA", "BDL", "BEL", "BHARATFORG", "BHEL", "BLUESTARCO", "BOSCHLTD", "BPCL",
+    "BRITANNIA", "BSE", "CAMS", "CGPOWER", "CHOLAFIN", "CIPLA", "COALINDIA", "COCHINSHIP", "COFORGE", "COLPAL",
+    "CONCOR", "COROMANDEL", "CROMPTON", "CUB", "CUMMINSIND", "DABUR", "DATAPATTNS", "DELHIVERY", "DIVISLAB", "DIXON",
+    "DLF", "DMART", "DRREDDY", "EICHERMOT", "ENRIN", "ETERNAL", "FEDERALBNK", "FORCEMOT", "FORTIS", "GAIL",
+    "GLENMARK", "GMRAIRPORT", "GODFRYPHLP", "GODREJCP", "GODREJPROP", "GRASIM", "GVT&D", "HAVELLS", "HCLTECH", "HDFCBANK",
+    "HDFCLIFE", "HINDALCO", "HINDPETRO", "HINDUNILVR", "HINDZINC", "HYUNDAI", "ICICIBANK", "ICICIGI", "ICICILIFE", "IDEA",
+    "IDFCFIRSTB", "INDHOTEL", "INDIANB", "INDIGO", "INDUSTOWER", "INFY", "INOXWIND", "IOC", "IRFC", "ITC",
+    "JSWENERGY", "JSWSTEEL", "JUBLFOOD", "KALYANKJIL", "KARURVYSYA", "KAYNES", "KEI", "KFINTECH", "KOTAKBANK", "KPITTECH",
+    "LAURUSLABS", "LICHSGFIN", "LICI", "LODHA", "LT", "LTM", "LUPIN", "MAHABANK", "MANAPPURAM", "MANKIND",
+    "MARICO", "MARUTI", "MAXHEALTH", "MAZDOCK", "MFSL", "MOTILALOFS", "MPHASIS", "MUTHOOTFIN", "NAM-INDIA", "NATIONALUM",
+    "NAUKRI", "NAVINFLUOR", "NBCC", "NESTLEIND", "NHPC", "NMDC", "NTPC", "NYKAA", "OBEROIRLTY", "OFSS",
+    "OIL", "ONGC", "PAGEIND", "PATANJALI", "PERSISTENT", "PETRONET", "PGEL", "PHOENIXLTD", "PIDILITIND", "PIIND",
+    "PNB", "PNBHOUSING", "POLYCAB", "POWERGRID", "POWERINDIA", "PRESTIGE", "RADICO", "RBLBANK", "RVNL", "SAGILITY",
+    "SAIL", "SBICARD", "SBILIFE", "SHREECEM", "SHRIRAMFIN", "SIEMENS", "SOLARINDS", "SUNPHARMA", "SUPREMEIND", "SUZLON",
+    "SYRMA", "TATACONSUM", "TATAELXSI", "TATASTEEL", "TCS", "TECHM", "TIINDIA", "TORNTPHARM", "TRENT", "TVSMOTOR",
+    "UJJIVANSFB", "ULTRACEMCO", "UNITDSPR", "UNOMINDA", "VEDL", "VMM", "VOLTAS", "WAAREEENER", "WIPRO", "YESBANK",
+    "ZYDUSLIFE",
+]
+
+
+def get_symbol_tier_info(sym: str) -> tuple:
+    t = sym.upper().strip()
+    if t in TIER_1_SYMS:
+        return "Tier 1 (0.45%)", 0.45, "ATM"
+    elif t in TIER_2_SYMS:
+        return "Tier 2 (0.55%)", 0.55, "ATM"
+    elif t in TIER_4_SYMS:
+        return "Tier 4 (0.85%)", 0.85, "ATM"
+    else:
+        return "Tier 3 (0.70%)", 0.70, "ATM"
+
+
+# ==========================================
+# 3. DHANHQ MASTER INSTRUMENT LOADER & API HELPERS
+# ==========================================
+def dhan_headers() -> dict:
+    return {
+        "Content-Type": "application/json",
+        "access-token": DHAN_ACCESS_TOKEN,
+        "client-id": DHAN_CLIENT_ID,
+    }
+
+
+def load_dhan_instrument_map(symbols: list) -> dict:
+    """
+    Fetches DhanHQ's official scrip master CSV to map NSE Equity symbols -> exact securityId & F&O lotSize.
+    """
+    inst_map = {}
+    for idx_sym, info in INDEX_SECURITY_IDS.items():
+        if idx_sym in symbols:
+            inst_map[idx_sym] = info.copy()
+
+    try:
+        resp = requests.get(SCRIP_MASTER_URL, timeout=30)
+        resp.raise_for_status()
+        df_m = pd.read_csv(io.StringIO(resp.text), low_memory=False)
+        df_m.columns = [c.strip() for c in df_m.columns]
+
+        # Extract NSE Equity security IDs
+        eq_df = df_m[
+            (df_m["SEM_EXM_EXCH_ID"] == "NSE")
+            & (df_m["SEM_SEGMENT"] == "E")
+            & (df_m["SEM_INSTRUMENT_NAME"] == "EQUITY")
+            & (df_m["SEM_SERIES"] == "EQ")
+        ]
+        eq_lookup = dict(zip(eq_df["SEM_TRADING_SYMBOL"].astype(str).str.strip().str.upper(), eq_df["SEM_SMST_SECURITY_ID"].astype(str).str.strip()))
+
+        # Extract NSE F&O lot sizes from OPTSTK rows
+        opt_df = df_m[
+            (df_m["SEM_EXM_EXCH_ID"] == "NSE")
+            & (df_m["SEM_SEGMENT"] == "D")
+            & (df_m["SEM_INSTRUMENT_NAME"] == "OPTSTK")
+        ]
+        lot_lookup = {}
+        if not opt_df.empty and "SEM_CUSTOM_SYMBOL" in opt_df.columns:
+            opt_df = opt_df.copy()
+            opt_df["ROOT_SYM"] = opt_df["SEM_CUSTOM_SYMBOL"].astype(str).str.split().str[0].str.upper()
+            lot_lookup = opt_df.groupby("ROOT_SYM")["SEM_LOT_SIZE"].first().to_dict()
+
+        for sym in symbols:
+            if sym in inst_map:
+                continue
+            s_up = sym.upper().strip()
+            sec_id = eq_lookup.get(s_up)
+            if sec_id:
+                inst_map[sym] = {
+                    "securityId": sec_id,
+                    "exchangeSegment": "NSE_EQ",
+                    "instrument": "EQUITY",
+                    "lotSize": int(lot_lookup.get(s_up, 1)),
+                }
+        print(f"[MASTER] Mapped {len(inst_map)}/{len(symbols)} symbols from DhanHQ Scrip Master.")
+    except Exception as e:
+        print(f"[WARN] Failed to load DhanHQ Scrip Master CSV: {e}")
+
+    return inst_map
+
+
+def fetch_dhan_intraday_5m(inst_info: dict, days_back: int = 60) -> pd.DataFrame:
+    """
+    Fetches official NSE 5-minute OHLCV candles from DhanHQ v2 (/v2/charts/intraday).
+    Matches tradingcharts.co / Dhan chart candles 1:1.
+    """
+    now_ist = datetime.now(IST)
+    from_dt = (now_ist - timedelta(days=days_back)).strftime("%Y-%m-%d")
+    to_dt   = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    payload = {
+        "securityId": str(inst_info["securityId"]),
+        "exchangeSegment": inst_info["exchangeSegment"],
+        "instrument": inst_info["instrument"],
+        "interval": "5",
+        "oi": False,
+        "fromDate": from_dt,
+        "toDate": to_dt,
+    }
+    try:
+        r = requests.post(f"{DHAN_BASE_URL}/charts/intraday", headers=dhan_headers(), json=payload, timeout=20)
+        if r.status_code != 200:
+            return pd.DataFrame()
+        data = r.json()
+        ts = data.get("timestamp", [])
+        if not ts:
+            return pd.DataFrame()
+        dt_series = pd.to_datetime(ts, unit="s", utc=True).tz_convert(IST)
+        df = pd.DataFrame({
+            "datetime": dt_series,
+            "open": np.array(data["open"], dtype=float),
+            "high": np.array(data["high"], dtype=float),
+            "low": np.array(data["low"], dtype=float),
+            "close": np.array(data["close"], dtype=float),
+            "volume": np.array(data.get("volume", [0] * len(ts)), dtype=float),
+        })
+        return df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame()
+
+
+def fetch_live_dhan_option_chain(inst_info: dict, side: str) -> dict:
+    """
+    Fetches live Option Chain LTP & Greeks (Delta) from DhanHQ v2 (/v2/optionchain)
+    for ITM (~0.70 Delta), ATM (~0.50 Delta), and OTM (~0.30 Delta) strikes!
+    """
+    seg = "IDX_I" if inst_info["exchangeSegment"] == "IDX_I" else "NSE_EQ"
+    scrip = int(inst_info["securityId"])
+    try:
+        r_exp = requests.post(
+            f"{DHAN_BASE_URL}/optionchain/expirylist",
+            headers=dhan_headers(),
+            json={"UnderlyingScrip": scrip, "UnderlyingSeg": seg},
+            timeout=10,
+        )
+        if r_exp.status_code != 200:
+            return {}
+        expiries = r_exp.json().get("data", [])
+        if not expiries:
+            return {}
+        nearest_exp = sorted(expiries)[0]
+
+        time.sleep(0.35)
+        r_oc = requests.post(
+            f"{DHAN_BASE_URL}/optionchain",
+            headers=dhan_headers(),
+            json={"UnderlyingScrip": scrip, "UnderlyingSeg": seg, "Expiry": nearest_exp},
+            timeout=12,
+        )
+        if r_oc.status_code != 200:
+            return {}
+        oc_data = r_oc.json().get("data", {}).get("oc", {})
+        if not oc_data:
+            return {}
+
+        opt_key = "ce" if side == "CE" else "pe"
+        candidates = []
+        for strike_str, legs in oc_data.items():
+            leg = legs.get(opt_key)
+            if not leg:
+                continue
+            ltp = float(leg.get("last_price", 0) or 0)
+            delta = abs(float(leg.get("greeks", {}).get("delta", 0) or 0))
+            if ltp > 0.5 and delta > 0.05:
+                candidates.append({"strike": float(strike_str), "ltp": ltp, "delta": delta, "expiry": nearest_exp})
+
+        if not candidates:
+            return {}
+
+        out = {}
+        for label, target_d in [("ITM", 0.70), ("ATM", 0.50), ("OTM", 0.30)]:
+            best = min(candidates, key=lambda x: abs(x["delta"] - target_d))
+            out[label] = best
+        return out
+    except Exception:
+        return {}
+
+
+# ==========================================
+# 4. OPTION PRICING & INDIAN BROKERAGE CALCULATOR
+# ==========================================
+def bs_option_price(spot: float, strike: float, dte_days: float, iv: float, side: str, r: float = 0.07) -> float:
+    T = max(dte_days / 365.0, 1.0 / (365.0 * 24.0))
+    sigma = max(iv, 0.12)
+    d1 = (math.log(spot / strike) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+    d2 = d1 - sigma * math.sqrt(T)
+    if side == "CE":
+        price = spot * norm.cdf(d1) - strike * math.exp(-r * T) * norm.cdf(d2)
+    else:
+        price = strike * math.exp(-r * T) * norm.cdf(-d2) - spot * norm.cdf(-d1)
+    return max(price, 0.50)
+
+
+def get_strike_for_delta(spot: float, dte_days: float, iv: float, side: str, target_delta: float) -> float:
+    T = max(dte_days / 365.0, 1.0 / (365.0 * 24.0))
+    sigma = max(iv, 0.12)
+    r = 0.07
+    d1 = norm.ppf(target_delta) if side == "CE" else norm.ppf(1.0 - target_delta)
+    strike = spot * math.exp(-d1 * sigma * math.sqrt(T) + (r + 0.5 * sigma ** 2) * T)
+    step = max(1.0, round(spot * 0.005))
+    return round(strike / step) * step
+
+
+def calc_indian_option_charges(buy_val: float, sell_val: float) -> dict:
+    """Exact NSE Options brokerage (Rs 40 round-trip) + STT (0.10%) + Exchange Txn + SEBI + Stamp + 18% GST."""
+    brokerage = 40.0
+    turnover  = buy_val + sell_val
+    stt       = round(sell_val * 0.001, 2)
+    exch_txn  = round(turnover * 0.0003503, 2)
+    sebi_fee  = round(turnover * 0.000001, 2)
+    stamp     = round(buy_val * 0.00003, 2)
+    gst       = round((brokerage + exch_txn + sebi_fee) * 0.18, 2)
+    total_tax_brok = round(brokerage + stt + exch_txn + sebi_fee + stamp + gst, 2)
+    return {
+        "brokerage": brokerage,
+        "taxes": round(total_tax_brok - brokerage, 2),
+        "total_charges": total_tax_brok,
+    }
+
+
+def compute_option_pnl_legs(spot_entry: float, spot_exit: float, hold_mins: float, iv: float, side: str, lot_size: int, live_oc: dict = None) -> dict:
+    """
+    Computes ITM (0.70), ATM (0.50), and OTM (0.30) option P&L using live DhanHQ Option Chain LTPs
+    when available in live mode, or calibrated Black-Scholes with exact NSE lot sizing in historical mode.
+    """
+    dte_entry = 4.5
+    dte_exit  = max(dte_entry - (hold_mins / (60.0 * 24.0)), 0.1)
+    lot = max(1, int(lot_size))
+
+    results = {}
+    for label, delta in [("ITM", 0.70), ("ATM", 0.50), ("OTM", 0.30)]:
+        if live_oc and label in live_oc:
+            strike  = live_oc[label]["strike"]
+            opt_ent = live_oc[label]["ltp"]
+            # Project exit premium via delta/BS change from spot_entry -> spot_exit
+            bs_ent  = bs_option_price(spot_entry, strike, dte_entry, iv, side)
+            bs_ext  = bs_option_price(spot_exit,  strike, dte_exit,  iv, side)
+            opt_ext = max(0.50, round(opt_ent + (bs_ext - bs_ent), 2))
+        else:
+            strike  = get_strike_for_delta(spot_entry, dte_entry, iv, side, delta)
+            opt_ent = round(bs_option_price(spot_entry, strike, dte_entry, iv, side), 2)
+            opt_ext = round(bs_option_price(spot_exit,  strike, dte_exit,  iv, side), 2)
+
+        # Size in exact NSE lot multiples nearest to CAPITAL_PER_TRADE (minimum 1 lot)
+        num_lots = max(1, int(round(CAPITAL_PER_TRADE / max(opt_ent * lot, 1.0))))
+        qty      = num_lots * lot
+        buy_val  = round(qty * opt_ent, 2)
+        sell_val = round(qty * opt_ext, 2)
+        gross_pnl = round(sell_val - buy_val, 2)
+        charges   = calc_indian_option_charges(buy_val, sell_val)
+        net_pnl   = round(gross_pnl - charges["total_charges"], 2)
+        net_pct   = round((net_pnl / max(buy_val, 1.0)) * 100.0, 2)
+
+        results[label] = {
+            "strike": strike,
+            "opt_entry": opt_ent,
+            "opt_exit": opt_ext,
+            "lots": num_lots,
+            "lot_size": lot,
+            "qty": qty,
+            "buy_val": buy_val,
+            "sell_val": sell_val,
+            "gross_pnl": gross_pnl,
+            "brokerage": charges["brokerage"],
+            "taxes": charges["taxes"],
+            "charges": charges["total_charges"],
+            "net_pnl": net_pnl,
+            "net_pct": net_pct,
+        }
+    return results
+
+
+# ==========================================
+# 5. INDICATOR & EXACT MYSCRIPT STRATEGY ENGINE
+# ==========================================
+def wilder_rma(series: pd.Series, length: int) -> pd.Series:
+    return series.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean()
+
+
+def calc_supertrend(high: pd.Series, low: pd.Series, close: pd.Series, period: int, factor: float):
+    prev_close = close.shift(1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    atr = wilder_rma(tr, period)
+    hl2 = (high + low) / 2.0
+    upper_band = (hl2 + factor * atr).to_numpy().copy()
+    lower_band = (hl2 - factor * atr).to_numpy().copy()
+    close_arr  = close.to_numpy()
+    atr_arr    = atr.to_numpy()
+
+    n = len(close)
+    st_val = np.full(n, np.nan)
+    st_dir = np.ones(n, dtype=int)
+
+    for i in range(1, n):
+        if np.isnan(atr_arr[i]):
+            continue
+        if np.isnan(atr_arr[i - 1]):
+            st_dir[i] = -1
+            st_val[i] = lower_band[i]
+            continue
+
+        if not (lower_band[i] > lower_band[i - 1] or close_arr[i - 1] < lower_band[i - 1]):
+            lower_band[i] = lower_band[i - 1]
+        if not (upper_band[i] < upper_band[i - 1] or close_arr[i - 1] > upper_band[i - 1]):
+            upper_band[i] = upper_band[i - 1]
+
+        if st_dir[i - 1] == -1:
+            if close_arr[i] < lower_band[i]:
+                st_dir[i], st_val[i] = 1, upper_band[i]
+            else:
+                st_dir[i], st_val[i] = -1, lower_band[i]
+        else:
+            if close_arr[i] > upper_band[i]:
+                st_dir[i], st_val[i] = -1, lower_band[i]
+            else:
+                st_dir[i], st_val[i] = 1, upper_band[i]
+
+    return st_val, st_dir
+
+
+def calc_adx(high: pd.Series, low: pd.Series, close: pd.Series, length: int):
+    prev_high, prev_low, prev_close = high.shift(1), low.shift(1), close.shift(1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    up_move, down_move = high - prev_high, prev_low - low
+
+    plus_dm  = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=high.index)
+    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=high.index)
+
+    tr_rma   = wilder_rma(tr, length)
+    di_plus  = 100.0 * wilder_rma(plus_dm, length) / tr_rma.replace(0, np.nan)
+    di_minus = 100.0 * wilder_rma(minus_dm, length) / tr_rma.replace(0, np.nan)
+    dx       = 100.0 * (di_plus - di_minus).abs() / (di_plus + di_minus).replace(0, np.nan)
+    adx      = wilder_rma(dx, length)
+    return di_plus, di_minus, adx
+
+
+def prepare_symbol_df(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy().sort_values("datetime").reset_index(drop=True)
+    df["date"] = df["datetime"].dt.date
+
+    # Daily CPR from previous trading day (matches request.security("D", ...[1]))
+    daily = df.groupby("date").agg(d_high=("high", "max"), d_low=("low", "min"), d_close=("close", "last")).reset_index()
+    daily["prev_h"] = daily["d_high"].shift(1)
+    daily["prev_l"] = daily["d_low"].shift(1)
+    daily["prev_c"] = daily["d_close"].shift(1)
+    daily["pivot"]  = (daily["prev_h"] + daily["prev_l"] + daily["prev_c"]) / 3.0
+    daily["bc"]     = (daily["prev_h"] + daily["prev_l"]) / 2.0
+    daily["tc"]     = (daily["pivot"] - daily["bc"]) + daily["pivot"]
+    daily["cpr_top"] = daily[["tc", "bc"]].max(axis=1)
+    daily["cpr_bot"] = daily[["tc", "bc"]].min(axis=1)
+    df = df.merge(daily[["date", "cpr_top", "cpr_bot"]], on="date", how="left")
+
+    prev_close = df["close"].shift(1)
+    tr1 = pd.concat([df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()], axis=1).max(axis=1)
+    df["atr1"] = tr1
+    df["atr"]  = wilder_rma(tr1, 14)
+    df["di_plus"], df["di_minus"], df["adx"] = calc_adx(df["high"], df["low"], df["close"], ADX_LEN)
+    df["st_val"], df["st_dir"] = calc_supertrend(df["high"], df["low"], df["close"], ST_PERIOD, ST_FACTOR)
+
+    log_ret = np.log(df["close"] / df["close"].shift(1))
+    df["iv"] = (log_ret.rolling(75).std() * np.sqrt(75 * 252)).fillna(0.24).clip(0.14, 0.75)
+
+    has_vol = df["volume"].sum() > 0
+    df["has_vol"] = has_vol
+    if has_vol:
+        df["vol_sma"] = df["volume"].rolling(20).mean()
+        hlc3 = (df["high"] + df["low"] + df["close"]) / 3.0
+        df["vwap"] = (hlc3 * df["volume"]).groupby(df["date"]).cumsum() / df["volume"].groupby(df["date"]).cumsum().replace(0, np.nan)
+    else:
+        df["vol_sma"] = np.nan
+        hlc3 = (df["high"] + df["low"] + df["close"]) / 3.0
+        df["vwap"] = hlc3.groupby(df["date"]).expanding().mean().reset_index(level=0, drop=True)
+
+    atr_sum = df["atr1"].rolling(CHOP_LEN).sum()
+    hl_span = (df["high"].rolling(CHOP_LEN).max() - df["low"].rolling(CHOP_LEN).min()).clip(lower=0.0001)
+    df["chop"] = 100.0 * np.log10(atr_sum / hl_span) / np.log10(CHOP_LEN)
+
+    st_flip = df["st_dir"].diff().fillna(0) != 0
+    df["bars_since_flip"] = df.groupby(st_flip.cumsum()).cumcount()
+
+    df_15 = (
+        df.set_index("datetime")
+        .resample("15min", origin="start_day", offset="15min")
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last"})
+        .dropna()
+    )
+    if len(df_15) >= 20:
+        _, htf_st_dir = calc_supertrend(df_15["high"], df_15["low"], df_15["close"], ST_PERIOD, ST_FACTOR)
+        df_15["conf_st_dir"] = pd.Series(htf_st_dir, index=df_15.index).shift(1)
+        df_15["conf_ema"]    = df_15["close"].ewm(span=20, adjust=False).mean().shift(1)
+        df_15["conf_close"]  = df_15["close"].shift(1)
+        df = pd.merge_asof(df, df_15[["conf_st_dir", "conf_ema", "conf_close"]].reset_index(), on="datetime", direction="backward")
+    else:
+        df["conf_st_dir"], df["conf_ema"], df["conf_close"] = np.nan, np.nan, np.nan
+
+    return df
+
+
+def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, target_date=None, live_oc_cache: dict = None) -> list:
+    """
+    Runs 1:1 synchronized bar-by-bar simulation matching 1_Master_Strategy_Plus_Box5.pine.
+    """
+    df = prepare_symbol_df(df_raw)
+    if len(df) < 40:
+        return []
+
+    tier_name, tgt_pct, rec_strike = get_symbol_tier_info(sym)
+    lot_size = int(inst_info.get("lotSize", 1))
+
+    n = len(df)
+    highs  = df["high"].to_numpy()
+    lows   = df["low"].to_numpy()
+    opens  = df["open"].to_numpy()
+    closes = df["close"].to_numpy()
+    vols   = df["volume"].to_numpy()
+    atrs   = df["atr"].to_numpy()
+    st_v   = df["st_val"].to_numpy()
+    st_d   = df["st_dir"].to_numpy()
+    adxs   = df["adx"].to_numpy()
+    dip    = df["di_plus"].to_numpy()
+    dim    = df["di_minus"].to_numpy()
+    vwaps  = df["vwap"].to_numpy()
+    chops  = df["chop"].to_numpy()
+    bsf    = df["bars_since_flip"].to_numpy()
+    vsma   = df["vol_sma"].to_numpy()
+    cpr_t  = df["cpr_top"].to_numpy()
+    cpr_b  = df["cpr_bot"].to_numpy()
+    htf_d  = df["conf_st_dir"].to_numpy()
+    htf_e  = df["conf_ema"].to_numpy()
+    htf_c  = df["conf_close"].to_numpy()
+    ivs    = df["iv"].to_numpy()
+    dts    = df["datetime"].tolist()
+    dates  = df["date"].tolist()
+    has_vol = bool(df["has_vol"].iloc[0])
+
+    last_sh, sh_broken = np.nan, False
+    last_sl, sl_broken = np.nan, False
+    bull_ob_top, bull_ob_bot, bull_ob_exp, bull_ob_used = np.nan, np.nan, -1, True
+    bear_ob_top, bear_ob_bot, bear_ob_exp, bear_ob_used = np.nan, np.nan, -1, True
+
+    flip_mid_up, flip_bar_up, flip_up_broke, flip_up_used = np.nan, -1, False, False
+    flip_mid_dn, flip_bar_dn, flip_dn_broke, flip_dn_used = np.nan, -1, False, False
+
+    trade_state = 0
+    entry_px, sl_px, tp_px = np.nan, np.nan, np.nan
+    tp_reached, is_trailing, peak_px = False, False, np.nan
+    entry_dt, entry_iv, entry_setup, entry_side = None, 0.24, "", ""
+    entry_bar_idx = -1
+    entry_at_open = True
+    daily_trades = 0
+    cur_day = None
+
+    completed_trades = []
+
+    for i in range(25, n):
+        dt = dts[i]
+        d  = dates[i]
+        if cur_day != d:
+            trade_state = 0
+            daily_trades = 0
+            cur_day = d
+
+        # Swing pivots
+        piv_idx = i - SWING_LEN
+        if piv_idx >= SWING_LEN:
+            win_h = highs[piv_idx - SWING_LEN : piv_idx + SWING_LEN + 1]
+            win_l = lows[piv_idx - SWING_LEN : piv_idx + SWING_LEN + 1]
+            if highs[piv_idx] == np.max(win_h):
+                last_sh, sh_broken = highs[piv_idx], False
+            if lows[piv_idx] == np.min(win_l):
+                last_sl, sl_broken = lows[piv_idx], False
+
+        if not bull_ob_used and not np.isnan(bull_ob_bot) and closes[i] < bull_ob_bot:
+            bull_ob_used = True
+        if not bear_ob_used and not np.isnan(bear_ob_top) and closes[i] > bear_ob_top:
+            bear_ob_used = True
+
+        if not np.isnan(last_sh) and not sh_broken and closes[i] > last_sh and closes[i - 1] <= last_sh:
+            sh_broken = True
+            for k in range(1, 11):
+                if i - k >= 0 and closes[i - k] < opens[i - k]:
+                    bull_ob_top, bull_ob_bot, bull_ob_exp, bull_ob_used = highs[i - k], lows[i - k], i + BOX_EXTEND, False
+                    break
+
+        if not np.isnan(last_sl) and not sl_broken and closes[i] < last_sl and closes[i - 1] >= last_sl:
+            sl_broken = True
+            for k in range(1, 11):
+                if i - k >= 0 and closes[i - k] > opens[i - k]:
+                    bear_ob_top, bear_ob_bot, bear_ob_exp, bear_ob_used = highs[i - k], lows[i - k], i + BOX_EXTEND, False
+                    break
+
+        if st_d[i] == -1 and st_d[i - 1] == 1:
+            flip_mid_up, flip_bar_up, flip_up_broke, flip_up_used = (highs[i] + lows[i]) / 2.0, i, False, False
+        elif not np.isnan(flip_mid_up) and closes[i] < flip_mid_up:
+            flip_up_broke = True
+
+        if st_d[i] == 1 and st_d[i - 1] == -1:
+            flip_mid_dn, flip_bar_dn, flip_dn_broke, flip_dn_used = (highs[i] + lows[i]) / 2.0, i, False, False
+        elif not np.isnan(flip_mid_dn) and closes[i] > flip_mid_dn:
+            flip_dn_broke = True
+
+        hr, mn = dt.hour, dt.minute
+        mins_day = hr * 60 + mn
+        in_entry_time = (565 <= mins_day <= (LAST_ENTRY_HOUR * 60 + LAST_ENTRY_MIN))
+        is_eod_bar    = (hr == EOD_HOUR and mn >= EOD_MIN) or (hr > EOD_HOUR)
+
+        # ------------------------------------------
+        # A. CHECK ENTRIES FIRST (MATCHING MYSCRIPT SECTION 11)
+        # ------------------------------------------
+        if trade_state == 0 and in_entry_time and daily_trades < MAX_TRADES_PER_DAY and not is_eod_bar:
+            if not np.isnan(atrs[i - 1]) and not np.isnan(cpr_t[i - 1]) and not np.isnan(st_v[i - 1]):
+                cpr_w_pct  = ((cpr_t[i - 1] - cpr_b[i - 1]) / closes[i - 1]) * 100.0
+                vwap_d_pct = (abs(closes[i - 1] - vwaps[i - 1]) / closes[i - 1]) * 100.0
+
+                chop_ok = (not USE_CHOP_IDX) or (chops[i - 1] < CHOP_MAX)
+                cool_ok = (not USE_ST_COOL) or (bsf[i - 1] >= ST_MIN_BARS)
+                cprw_ok = (not USE_CPR_WIDTH) or (cpr_w_pct <= MAX_CPR_PCT)
+                vwpd_ok = vwap_d_pct >= MIN_VWAP_DIST
+
+                is_choppy_mkt  = not (chop_ok and cool_ok and cprw_ok and vwpd_ok)
+                is_choppy_flip = not (cprw_ok and vwpd_ok)
+
+                htf_bull = (not USE_HTF) or (np.isnan(htf_d[i - 1])) or ((htf_d[i - 1] == -1) and (htf_c[i - 1] > htf_e[i - 1]))
+                htf_bear = (not USE_HTF) or (np.isnan(htf_d[i - 1])) or ((htf_d[i - 1] == 1)  and (htf_c[i - 1] < htf_e[i - 1]))
+
+                vol_ok   = (not USE_VOL) or (not has_vol) or (np.isnan(vsma[i - 2])) or (vols[i - 2] >= vsma[i - 2] * VOL_MULT)
+                adx_base = (adxs[i - 1] >= ADX_MIN) and (not ADX_RISING or adxs[i - 1] > adxs[i - 2])
+                adx_ce   = (not USE_ADX) or (adx_base and dip[i - 1] > dim[i - 1])
+                adx_pe   = (not USE_ADX) or (adx_base and dim[i - 1] > dip[i - 1])
+
+                cpr_ce   = (not USE_CPR) or (closes[i - 1] > cpr_t[i - 1])
+                cpr_pe   = (not USE_CPR) or (closes[i - 1] < cpr_b[i - 1])
+                vwap_ce  = closes[i - 1] > vwaps[i - 1]
+                vwap_pe  = closes[i - 1] < vwaps[i - 1]
+
+                # 1. RETEST
+                c1_rng  = highs[i - 2] - lows[i - 2]
+                c1_body = abs(closes[i - 2] - opens[i - 2])
+                c1_mid  = (highs[i - 2] + lows[i - 2]) / 2.0
+
+                imp_ce  = (closes[i - 2] > opens[i - 2]) and (closes[i - 2] > st_v[i - 2]) and (c1_body >= atrs[i - 2] * C1_MIN_ATR) and (c1_body >= c1_rng * C1_BODY_RATIO) and vol_ok
+                imp_pe  = (closes[i - 2] < opens[i - 2]) and (closes[i - 2] < st_v[i - 2]) and (c1_body >= atrs[i - 2] * C1_MIN_ATR) and (c1_body >= c1_rng * C1_BODY_RATIO) and vol_ok
+
+                ret_ce  = imp_ce and (closes[i - 1] >= c1_mid) and (lows[i - 1] >= lows[i - 2]) and (st_d[i - 1] == -1) and cpr_ce and vwap_ce and adx_ce and (not is_choppy_mkt) and htf_bull
+                ret_pe  = imp_pe and (closes[i - 1] <= c1_mid) and (highs[i - 1] <= highs[i - 2]) and (st_d[i - 1] == 1)  and cpr_pe and vwap_pe and adx_pe and (not is_choppy_mkt) and htf_bear
+
+                # 2. SMC OB (fills on bar close in Pine -> checked on bar i close, exits start on i+1)
+                ob_ce   = (not bull_ob_used) and (not np.isnan(bull_ob_top)) and (i <= bull_ob_exp) and (lows[i] <= bull_ob_top) and (closes[i] > bull_ob_bot) and (closes[i] > opens[i]) and (st_d[i] == -1) and (closes[i] > vwaps[i]) and adx_ce and cpr_ce and (not is_choppy_mkt) and htf_bull
+                ob_pe   = (not bear_ob_used) and (not np.isnan(bear_ob_top)) and (i <= bear_ob_exp) and (highs[i] >= bear_ob_bot) and (closes[i] < bear_ob_top) and (closes[i] < opens[i]) and (st_d[i] == 1)  and (closes[i] < vwaps[i]) and adx_pe and cpr_pe and (not is_choppy_mkt) and htf_bear
+
+                # 3. FLIP50
+                age_up  = (i - 1) - flip_bar_up
+                age_dn  = (i - 1) - flip_bar_dn
+                flp_ce  = USE_FLIP_50 and (not flip_up_used) and (not flip_up_broke) and (FLIP_MIN_BARS <= age_up <= FLIP_MAX_BARS) and (st_d[i - 1] == -1) and (lows[i - 1] <= flip_mid_up + atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] > flip_mid_up) and (closes[i - 1] > opens[i - 1]) and cpr_ce and vwap_ce and (dip[i - 1] > dim[i - 1]) and (not is_choppy_flip) and htf_bull
+                flp_pe  = USE_FLIP_50 and (not flip_dn_used) and (not flip_dn_broke) and (FLIP_MIN_BARS <= age_dn <= FLIP_MAX_BARS) and (st_d[i - 1] == 1)  and (highs[i - 1] >= flip_mid_dn - atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] < flip_mid_dn) and (closes[i - 1] < opens[i - 1]) and cpr_pe and vwap_pe and (dim[i - 1] > dip[i - 1]) and (not is_choppy_flip) and htf_bear
+
+                if ret_ce or ob_ce or flp_ce:
+                    is_ob = (not ret_ce) and ob_ce
+                    trade_state   = 1
+                    entry_side    = "CE"
+                    entry_setup   = "RETEST" if ret_ce else ("SMC OB" if is_ob else "FLIP50")
+                    entry_px      = float(closes[i]) if is_ob else float(opens[i])
+                    atr_ref       = float(atrs[i]) if is_ob else float(atrs[i - 1])
+                    buf           = atr_ref * ATR_SL_MULT
+                    if is_ob:
+                        bull_ob_used  = True
+                        sl_px         = float(bull_ob_bot) - buf
+                        entry_at_open = False
+                    else:
+                        if entry_setup == "FLIP50":
+                            flip_up_used = True
+                        sl_px         = min(float(lows[i - 1]), float(lows[i - 2])) - buf
+                        entry_at_open = True
+                    if sl_px >= entry_px or (entry_px - sl_px) > (atr_ref * 1.5):
+                        sl_px = entry_px - (atr_ref * 1.2)
+                    tp_px         = entry_px * (1.0 + tgt_pct / 100.0)
+                    tp_reached    = False
+                    is_trailing   = False
+                    peak_px       = entry_px
+                    entry_dt      = dt
+                    entry_iv      = float(ivs[i - 1])
+                    entry_bar_idx = i
+                    daily_trades += 1
+
+                elif ret_pe or ob_pe or flp_pe:
+                    is_ob = (not ret_pe) and ob_pe
+                    trade_state   = -1
+                    entry_side    = "PE"
+                    entry_setup   = "RETEST" if ret_pe else ("SMC OB" if is_ob else "FLIP50")
+                    entry_px      = float(closes[i]) if is_ob else float(opens[i])
+                    atr_ref       = float(atrs[i]) if is_ob else float(atrs[i - 1])
+                    buf           = atr_ref * ATR_SL_MULT
+                    if is_ob:
+                        bear_ob_used  = True
+                        sl_px         = float(bear_ob_top) + buf
+                        entry_at_open = False
+                    else:
+                        if entry_setup == "FLIP50":
+                            flip_dn_used = True
+                        sl_px         = max(float(highs[i - 1]), float(highs[i - 2])) + buf
+                        entry_at_open = True
+                    if sl_px <= entry_px or (sl_px - entry_px) > (atr_ref * 1.5):
+                        sl_px = entry_px + (atr_ref * 1.2)
+                    tp_px         = entry_px * (1.0 - tgt_pct / 100.0)
+                    tp_reached    = False
+                    is_trailing   = False
+                    peak_px       = entry_px
+                    entry_dt      = dt
+                    entry_iv      = float(ivs[i - 1])
+                    entry_bar_idx = i
+                    daily_trades += 1
+
+        # ------------------------------------------
+        # B. CHECK EXITS (MATCHING MYSCRIPT SECTION 12: exitWindow)
+        # ------------------------------------------
+        exit_window = (i > entry_bar_idx) or entry_at_open
+        if trade_state == 1 and exit_window:
+            tp_hit = (not tp_reached) and (highs[i] >= tp_px)
+            sl_hit = lows[i] <= sl_px
+            exit_px, exit_reason = np.nan, ""
+
+            if tp_hit and not sl_hit:
+                if TRAIL_AFTER_TGT:
+                    tp_reached  = True
+                    is_trailing = True
+                    peak_px     = float(highs[i])
+                    lock_lvl    = entry_px + (tp_px - entry_px) * POST_TGT_LOCK_FRAC
+                    sl_px       = max(sl_px, lock_lvl)
+                else:
+                    exit_px, exit_reason = tp_px, f"TARGET (+{tgt_pct}%)"
+            elif sl_hit:
+                exit_px = float(opens[i]) if opens[i] < sl_px else sl_px
+                if tp_reached and exit_px < entry_px:
+                    exit_px = entry_px + (tp_px - entry_px) * POST_TGT_LOCK_FRAC
+                exit_reason = "POST-TGT TRAIL EXIT" if tp_reached else ("ATR TRAIL EXIT" if is_trailing else "STOP LOSS")
+            elif is_eod_bar:
+                exit_px, exit_reason = float(closes[i]), "EOD SQUARE-OFF"
+
+            if not np.isnan(exit_px):
+                hold_mins = max((dt - entry_dt).total_seconds() / 60.0, 5.0)
+                spot_pnl_pct = round(((exit_px - entry_px) / entry_px) * 100.0, 3)
+                live_oc = live_oc_cache.get((sym, "CE")) if (live_oc_cache and d == target_date) else None
+                opt_legs = compute_option_pnl_legs(entry_px, exit_px, hold_mins, entry_iv, "CE", lot_size, live_oc)
+                rec_leg  = opt_legs[rec_strike]
+                if target_date is None or d == target_date:
+                    completed_trades.append({
+                        "Date": str(d),
+                        "Symbol": sym,
+                        "Tier": tier_name,
+                        "Setup": entry_setup,
+                        "Side": "CE",
+                        "Rec_Strike": rec_strike,
+                        "Entry_Time": entry_dt.strftime("%H:%M"),
+                        "Exit_Time": dt.strftime("%H:%M"),
+                        "Spot_Entry": round(entry_px, 2),
+                        "Spot_Exit": round(exit_px, 2),
+                        "Spot_PnL_%": spot_pnl_pct,
+                        "Exit_Reason": exit_reason,
+                        "Lot_Size": lot_size,
+                        "Strike_Price": rec_leg["strike"],
+                        "Opt_Entry": rec_leg["opt_entry"],
+                        "Opt_Exit": rec_leg["opt_exit"],
+                        "Qty": rec_leg["qty"],
+                        "Capital_Used": rec_leg["buy_val"],
+                        "Gross_PnL_Rs": rec_leg["gross_pnl"],
+                        "Brokerage_Rs": rec_leg["brokerage"],
+                        "Taxes_Charges_Rs": rec_leg["taxes"],
+                        "Total_Cost_Rs": rec_leg["charges"],
+                        "Net_PnL_Rs": rec_leg["net_pnl"],
+                        "Net_ROI_%": rec_leg["net_pct"],
+                        "ITM_Net_PnL_Rs": opt_legs["ITM"]["net_pnl"],
+                        "ATM_Net_PnL_Rs": opt_legs["ATM"]["net_pnl"],
+                        "OTM_Net_PnL_Rs": opt_legs["OTM"]["net_pnl"],
+                    })
+                trade_state = 0
+            else:
+                if tp_reached:
+                    peak_px = max(peak_px, float(highs[i]))
+                    sl_px = max(sl_px, peak_px - float(atrs[i]) * POST_TGT_MUL)
+                elif PRE_TGT_TRAIL:
+                    gain_pct = ((float(highs[i]) - entry_px) / entry_px) * 100.0
+                    if gain_pct >= TRAIL_ACT_PCT:
+                        is_trailing = True
+                        sl_px = max(sl_px, float(closes[i]) - float(atrs[i]) * ATR_TRAIL_MUL)
+
+        elif trade_state == -1 and exit_window:
+            tp_hit = (not tp_reached) and (lows[i] <= tp_px)
+            sl_hit = highs[i] >= sl_px
+            exit_px, exit_reason = np.nan, ""
+
+            if tp_hit and not sl_hit:
+                if TRAIL_AFTER_TGT:
+                    tp_reached  = True
+                    is_trailing = True
+                    peak_px     = float(lows[i])
+                    lock_lvl    = entry_px - (entry_px - tp_px) * POST_TGT_LOCK_FRAC
+                    sl_px       = min(sl_px, lock_lvl)
+                else:
+                    exit_px, exit_reason = tp_px, f"TARGET (-{tgt_pct}%)"
+            elif sl_hit:
+                exit_px = float(opens[i]) if opens[i] > sl_px else sl_px
+                if tp_reached and exit_px > entry_px:
+                    exit_px = entry_px - (entry_px - tp_px) * POST_TGT_LOCK_FRAC
+                exit_reason = "POST-TGT TRAIL EXIT" if tp_reached else ("ATR TRAIL EXIT" if is_trailing else "STOP LOSS")
+            elif is_eod_bar:
+                exit_px, exit_reason = float(closes[i]), "EOD SQUARE-OFF"
+
+            if not np.isnan(exit_px):
+                hold_mins = max((dt - entry_dt).total_seconds() / 60.0, 5.0)
+                spot_pnl_pct = round(((entry_px - exit_px) / entry_px) * 100.0, 3)
+                live_oc = live_oc_cache.get((sym, "PE")) if (live_oc_cache and d == target_date) else None
+                opt_legs = compute_option_pnl_legs(entry_px, exit_px, hold_mins, entry_iv, "PE", lot_size, live_oc)
+                rec_leg  = opt_legs[rec_strike]
+                if target_date is None or d == target_date:
+                    completed_trades.append({
+                        "Date": str(d),
+                        "Symbol": sym,
+                        "Tier": tier_name,
+                        "Setup": entry_setup,
+                        "Side": "PE",
+                        "Rec_Strike": rec_strike,
+                        "Entry_Time": entry_dt.strftime("%H:%M"),
+                        "Exit_Time": dt.strftime("%H:%M"),
+                        "Spot_Entry": round(entry_px, 2),
+                        "Spot_Exit": round(exit_px, 2),
+                        "Spot_PnL_%": spot_pnl_pct,
+                        "Exit_Reason": exit_reason,
+                        "Lot_Size": lot_size,
+                        "Strike_Price": rec_leg["strike"],
+                        "Opt_Entry": rec_leg["opt_entry"],
+                        "Opt_Exit": rec_leg["opt_exit"],
+                        "Qty": rec_leg["qty"],
+                        "Capital_Used": rec_leg["buy_val"],
+                        "Gross_PnL_Rs": rec_leg["gross_pnl"],
+                        "Brokerage_Rs": rec_leg["brokerage"],
+                        "Taxes_Charges_Rs": rec_leg["taxes"],
+                        "Total_Cost_Rs": rec_leg["charges"],
+                        "Net_PnL_Rs": rec_leg["net_pnl"],
+                        "Net_ROI_%": rec_leg["net_pct"],
+                        "ITM_Net_PnL_Rs": opt_legs["ITM"]["net_pnl"],
+                        "ATM_Net_PnL_Rs": opt_legs["ATM"]["net_pnl"],
+                        "OTM_Net_PnL_Rs": opt_legs["OTM"]["net_pnl"],
+                    })
+                trade_state = 0
+            else:
+                if tp_reached:
+                    peak_px = min(peak_px, float(lows[i]))
+                    sl_px = min(sl_px, peak_px + float(atrs[i]) * POST_TGT_MUL)
+                elif PRE_TGT_TRAIL:
+                    gain_pct = ((entry_px - float(lows[i])) / entry_px) * 100.0
+                    if gain_pct >= TRAIL_ACT_PCT:
+                        is_trailing = True
+                        sl_px = min(sl_px, float(closes[i]) + float(atrs[i]) * ATR_TRAIL_MUL)
+
+    return completed_trades
+
+
+def apply_5_slot_portfolio_cap(trades: list, max_slots: int = MAX_CONCURRENT_SLOTS) -> list:
+    if not trades:
+        return []
+    df_t = pd.DataFrame(trades)
+    df_t["_ent"] = pd.to_datetime(df_t["Date"] + " " + df_t["Entry_Time"])
+    df_t["_ext"] = pd.to_datetime(df_t["Date"] + " " + df_t["Exit_Time"])
+    df_t = df_t.sort_values(["_ent", "Symbol"]).reset_index(drop=True)
+    active_ends = []
+    kept = []
+    for _, row in df_t.iterrows():
+        active_ends = [t_end for t_end in active_ends if t_end > row["_ent"]]
+        if len(active_ends) < max_slots:
+            active_ends.append(row["_ext"])
+            kept.append(row.drop(["_ent", "_ext"]).to_dict())
+    return kept
+
+
+# ==========================================
+# 6. STYLED EXCEL REPORT GENERATOR
+# ==========================================
+def generate_styled_excel(trades_list: list, filepath: Path, report_title: str):
+    wb = Workbook()
+    hdr_fill   = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
+    sub_fill   = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+    zebra_fill = PatternFill(start_color="F5F7FA", end_color="F5F7FA", fill_type="solid")
+    win_fill   = PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid")
+    loss_fill  = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+
+    hdr_font   = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    title_font = Font(name="Calibri", size=14, bold=True, color="1B365D")
+    bold_font  = Font(name="Calibri", size=10, bold=True, color="000000")
+    reg_font   = Font(name="Calibri", size=10, bold=False, color="000000")
+
+    thin_side   = Side(style="thin", color="D9D9D9")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    df = pd.DataFrame(trades_list)
+
+    ws1 = wb.active
+    ws1.title = "1_Executive_Summary"
+    ws1.views.sheetView[0].showGridLines = True
+    ws1["A1"] = report_title
+    ws1["A1"].font = title_font
+    ws1["A2"] = f"Official DhanHQ NSE Data | Max {MAX_CONCURRENT_SLOTS} Concurrent Slots (Rs {CAPITAL_PER_TRADE:,.0f}/slot) | Exact Lot Size + NSE Brokerage & Taxes"
+    ws1["A2"].font = Font(name="Calibri", size=10, italic=True, color="595959")
+
+    if df.empty:
+        ws1["A4"] = "No trades triggered during this period."
+        wb.save(filepath)
+        return
+
+    headers_kpi = ["Strike Strategy", "Total Trades", "Winning Trades", "Win Rate %", "Gross P&L (Rs)", "Brokerage & Taxes (Rs)", "Net P&L (Rs)", "Avg Net P&L / Trade (Rs)"]
+    ws1.append([])
+    ws1.append(headers_kpi)
+    for col_idx in range(1, len(headers_kpi) + 1):
+        c = ws1.cell(row=4, column=col_idx)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.alignment = Alignment(horizontal="center", vertical="center")
+
+    tot_trades = len(df)
+    wins_rec   = int((df["Net_PnL_Rs"] > 0).sum())
+    win_rate   = round((wins_rec / tot_trades) * 100.0, 2)
+    gross_rec  = round(df["Gross_PnL_Rs"].sum(), 2)
+    cost_rec   = round(df["Total_Cost_Rs"].sum(), 2)
+    net_rec    = round(df["Net_PnL_Rs"].sum(), 2)
+    avg_rec    = round(df["Net_PnL_Rs"].mean(), 2)
+
+    itm_wins = int((df["ITM_Net_PnL_Rs"] > 0).sum())
+    atm_wins = int((df["ATM_Net_PnL_Rs"] > 0).sum())
+    otm_wins = int((df["OTM_Net_PnL_Rs"] > 0).sum())
+
+    summary_rows = [
+        ["ATM (0.50 Delta — Primary)", tot_trades, wins_rec, win_rate, gross_rec, cost_rec, net_rec, avg_rec],
+        ["All ITM (0.70 Delta)", tot_trades, itm_wins, round(itm_wins / tot_trades * 100, 2), "-", "-", round(df["ITM_Net_PnL_Rs"].sum(), 2), round(df["ITM_Net_PnL_Rs"].mean(), 2)],
+        ["All ATM (0.50 Delta)", tot_trades, atm_wins, round(atm_wins / tot_trades * 100, 2), "-", "-", round(df["ATM_Net_PnL_Rs"].sum(), 2), round(df["ATM_Net_PnL_Rs"].mean(), 2)],
+        ["All OTM (0.30 Delta)", tot_trades, otm_wins, round(otm_wins / tot_trades * 100, 2), "-", "-", round(df["OTM_Net_PnL_Rs"].sum(), 2), round(df["OTM_Net_PnL_Rs"].mean(), 2)],
+    ]
+
+    for r_i, r_data in enumerate(summary_rows, start=5):
+        ws1.append(r_data)
+        for c_i in range(1, len(headers_kpi) + 1):
+            cell = ws1.cell(row=r_i, column=c_i)
+            cell.font = bold_font if r_i == 5 else reg_font
+            cell.border = cell_border
+            if r_i == 5:
+                cell.fill = sub_fill
+            if isinstance(cell.value, (int, float)) and c_i >= 5:
+                cell.number_format = "#,##0.00"
+
+    ws1.append([])
+    ws1.append(["Setup Type", "Trades", "Wins", "Win Rate %", "Net P&L (Rs)", "Avg Net P&L (Rs)"])
+    for c_i in range(1, 7):
+        c = ws1.cell(row=10, column=c_i)
+        c.fill = hdr_fill
+        c.font = hdr_font
+
+    for idx_s, (stp, grp) in enumerate(df.groupby("Setup"), start=11):
+        w_s = int((grp["Net_PnL_Rs"] > 0).sum())
+        ws1.append([stp, len(grp), w_s, round(w_s / len(grp) * 100, 2), round(grp["Net_PnL_Rs"].sum(), 2), round(grp["Net_PnL_Rs"].mean(), 2)])
+        for c_i in range(1, 7):
+            cell = ws1.cell(row=idx_s, column=c_i)
+            cell.font = reg_font
+            cell.border = cell_border
+            if c_i in (5, 6):
+                cell.number_format = "#,##0.00"
+
+    ws2 = wb.create_sheet("2_Symbol_Performance")
+    ws2.views.sheetView[0].showGridLines = True
+    sym_grp = df.groupby(["Symbol", "Tier", "Rec_Strike"]).agg(
+        Trades=("Net_PnL_Rs", "count"),
+        Wins=("Net_PnL_Rs", lambda x: int((x > 0).sum())),
+        Gross_PnL_Rs=("Gross_PnL_Rs", "sum"),
+        Total_Cost_Rs=("Total_Cost_Rs", "sum"),
+        Net_PnL_Rs=("Net_PnL_Rs", "sum"),
+        ITM_Net_Rs=("ITM_Net_PnL_Rs", "sum"),
+        ATM_Net_Rs=("ATM_Net_PnL_Rs", "sum"),
+        OTM_Net_Rs=("OTM_Net_PnL_Rs", "sum"),
+    ).reset_index().sort_values("Net_PnL_Rs", ascending=False)
+    sym_grp["Win_Rate_%"] = (sym_grp["Wins"] / sym_grp["Trades"] * 100).round(2)
+
+    cols_s2 = list(sym_grp.columns)
+    ws2.append(cols_s2)
+    for c_i in range(1, len(cols_s2) + 1):
+        c = ws2.cell(row=1, column=c_i)
+        c.fill = hdr_fill
+        c.font = hdr_font
+
+    for r_idx, row_vals in enumerate(sym_grp.itertuples(index=False), start=2):
+        ws2.append(list(row_vals))
+        for c_i in range(1, len(cols_s2) + 1):
+            cell = ws2.cell(row=r_idx, column=c_i)
+            cell.font = reg_font
+            cell.border = cell_border
+            if r_idx % 2 == 1:
+                cell.fill = zebra_fill
+            if isinstance(cell.value, float):
+                cell.number_format = "#,##0.00"
+
+    ws3 = wb.create_sheet("3_All_Paper_Trades")
+    ws3.views.sheetView[0].showGridLines = True
+    cols_s3 = list(df.columns)
+    ws3.append(cols_s3)
+    for c_i in range(1, len(cols_s3) + 1):
+        c = ws3.cell(row=1, column=c_i)
+        c.fill = hdr_fill
+        c.font = hdr_font
+
+    net_col_idx = cols_s3.index("Net_PnL_Rs") + 1
+    for r_idx, row_vals in enumerate(df.itertuples(index=False), start=2):
+        ws3.append(list(row_vals))
+        is_win = row_vals[net_col_idx - 1] > 0
+        for c_i in range(1, len(cols_s3) + 1):
+            cell = ws3.cell(row=r_idx, column=c_i)
+            cell.font = reg_font
+            cell.border = cell_border
+            if c_i == net_col_idx:
+                cell.fill = win_fill if is_win else loss_fill
+                cell.font = bold_font
+            elif r_idx % 2 == 1:
+                cell.fill = zebra_fill
+            if isinstance(cell.value, float):
+                cell.number_format = "#,##0.00"
+
+    for ws in [ws1, ws2, ws3]:
+        ws.freeze_panes = "A2" if ws != ws1 else "A5"
+        for col in ws.columns:
+            max_len = 0
+            col_letter = get_column_letter(col[0].column)
+            for cell in col:
+                val_str = str(cell.value or "")
+                if len(val_str) > max_len:
+                    max_len = len(val_str)
+            ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 34)
+
+    wb.save(filepath)
+    print(f"[EXCEL] Saved report: {filepath}")
+
+
+# ==========================================
+# 7. TELEGRAM & STATE HELPERS
+# ==========================================
+def send_telegram(msg: str):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("[TG SKIPPED - NO TOKEN]", msg)
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    try:
+        requests.post(url, json={"chat_id": TG_CHAT_ID, "text": msg, "parse_mode": "HTML"}, timeout=15)
+    except Exception as e:
+        print(f"[TG ERROR] {e}")
+
+
+def load_paper_state(today_str: str) -> dict:
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text())
+            if data.get("date") == today_str:
+                data.setdefault("sent_keys", [])
+                return data
+        except Exception:
+            pass
+    return {"date": today_str, "sent_keys": []}
+
+
+def save_paper_state(state: dict):
+    STATE_FILE.write_text(json.dumps(state, indent=2))
+
+
+# ==========================================
+# 8. MAIN ENTRYPOINT (DHANHQ LIVE / 60-DAY BACKTEST / TEST)
+# ==========================================
+def main():
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    print(f"[{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}] Running DhanHQ Official Paper Trader (Mode={RUN_MODE})...")
+
+    if not DHAN_ACCESS_TOKEN or not DHAN_CLIENT_ID:
+        print("[ERROR] Missing DHAN_CLIENT_ID or DHAN_ACCESS_TOKEN in GitHub Secrets!")
+        return
+
+    inst_map = load_dhan_instrument_map(WATCHLIST)
+
+    if RUN_MODE == "test":
+        sample_df = fetch_dhan_intraday_5m(inst_map["NIFTY"], days_back=5)
+        oc_sample = fetch_live_dhan_option_chain(inst_map["NIFTY"], "CE")
+        send_telegram("\n".join([
+            "🧪 <b>DhanHQ Official Paper Trader — TEST OK</b>",
+            f"📡 <b>DhanHQ 5m Feed:</b> {'✅ Connected (' + str(len(sample_df)) + ' bars)' if not sample_df.empty else '❌ Token Expired'}",
+            f"⛓ <b>Live Option Chain:</b> {'✅ Connected (ATM Strike: ' + str(oc_sample.get('ATM', {}).get('strike')) + ' @ ₹' + str(oc_sample.get('ATM', {}).get('ltp')) + ')' if oc_sample else '⚠️ Market Closed / Unavailable'}",
+            f"📋 <b>Watchlist:</b> {len(inst_map)}/{len(WATCHLIST)} Official NSE Symbols Mapped",
+            f"💰 <b>Capital Cap:</b> {MAX_CONCURRENT_SLOTS} Concurrent Slots × ₹{CAPITAL_PER_TRADE:,.0f} (Exact Lot Size + NSE Brokerage & Taxes)",
+        ]))
+        return
+
+    if RUN_MODE == "backtest60d":
+        all_trades = []
+        for idx_s, (sym, info) in enumerate(inst_map.items(), 1):
+            df_s = fetch_dhan_intraday_5m(info, days_back=60)
+            if not df_s.empty:
+                t_list = run_symbol_simulation(sym, df_s, info, target_date=None)
+                all_trades.extend(t_list)
+            if idx_s % 25 == 0:
+                print(f"[PROGRESS] Simulated {idx_s}/{len(inst_map)} symbols...")
+            time.sleep(0.12)
+
+        all_trades = apply_5_slot_portfolio_cap(all_trades, MAX_CONCURRENT_SLOTS)
+        out_xlsx = REPORTS_DIR / f"Dhan_Backtest_60D_Options_PnL_{today_str}.xlsx"
+        generate_styled_excel(all_trades, out_xlsx, f"DhanHQ Official 60-Day Options Backtest (5-Slot Rs 1L Cap) — {today_str}")
+        if all_trades:
+            df_t = pd.DataFrame(all_trades)
+            net_rs = df_t["Net_PnL_Rs"].sum()
+            win_rt = (df_t["Net_PnL_Rs"] > 0).mean() * 100
+            send_telegram("\n".join([
+                "📊 <b>DhanHQ Official 60-Day Options Backtest Complete</b>",
+                f"📈 <b>Executed Trades (5-Slot Cap):</b> {len(df_t)} | <b>Win Rate:</b> {win_rt:.1f}%",
+                f"💰 <b>Net P&L (After Brokerage & NSE Taxes):</b> ₹{net_rs:,.2f}",
+                f"📁 <b>Excel Saved:</b> <code>{out_xlsx}</code>",
+            ]))
+        return
+
+    # LIVE PAPER TRADING MODE (Runs every 5 mins Mon-Fri on official DhanHQ 5m candles)
+    if now_ist.weekday() >= 5:
+        print("Weekend detected. Skipping live paper scan.")
+        return
+
+    state = load_paper_state(today_str)
+    today_date = now_ist.date()
+    todays_trades = []
+    live_oc_cache = {}
+
+    for sym, info in inst_map.items():
+        # Fetch last 5 days so CPR + 15m HTF + 100-bar SMC context match TradingCharts 1:1
+        df_s = fetch_dhan_intraday_5m(info, days_back=5)
+        if df_s.empty:
+            continue
+        t_list = run_symbol_simulation(sym, df_s, info, target_date=today_date, live_oc_cache=live_oc_cache)
+        todays_trades.extend(t_list)
+        time.sleep(0.10)
+
+    todays_trades = apply_5_slot_portfolio_cap(todays_trades, MAX_CONCURRENT_SLOTS)
+
+    for tr in todays_trades:
+        key = f"{today_str}_{tr['Symbol']}_{tr['Side']}_{tr['Entry_Time']}_{tr['Exit_Time']}"
+        if key not in state["sent_keys"]:
+            state["sent_keys"].append(key)
+            icon = "🟢" if tr["Net_PnL_Rs"] > 0 else "🔴"
+            send_telegram("\n".join([
+                f"{icon} <b>DHAN PAPER TRADE CLOSED — {tr['Symbol']} {tr['Side']}</b> [{tr['Setup']}]",
+                f"🎯 <b>Strike:</b> {tr['Rec_Strike']} {tr['Strike_Price']} | <b>Qty:</b> {tr['Qty']} (Lot: {tr['Lot_Size']})",
+                f"⏱ <b>Time:</b> {tr['Entry_Time']} → {tr['Exit_Time']} ({tr['Exit_Reason']})",
+                f"💵 <b>Option:</b> ₹{tr['Opt_Entry']} → ₹{tr['Opt_Exit']} | <b>Charges:</b> ₹{tr['Total_Cost_Rs']}",
+                f"💰 <b>Net P&L:</b> ₹{tr['Net_PnL_Rs']:+,.2f} ({tr['Net_ROI_%']:+.1f}%)",
+            ]))
+
+    daily_xlsx = REPORTS_DIR / f"Dhan_Paper_PnL_{today_str}.xlsx"
+    generate_styled_excel(todays_trades, daily_xlsx, f"DhanHQ Daily Paper Trading Options P&L (5-Slot Rs 1L Cap) — {today_str}")
+    save_paper_state(state)
+    print(f"[DHAN LIVE PAPER] Completed. Today's closed paper trades: {len(todays_trades)}")
+
+
+if __name__ == "__main__":
+    main()
