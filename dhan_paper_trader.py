@@ -169,56 +169,102 @@ def dhan_headers() -> dict:
 
 def load_dhan_instrument_map(symbols: list) -> dict:
     """
-    Fetches DhanHQ's official scrip master CSV to map NSE Equity symbols -> exact securityId & F&O lotSize.
+    Fetches DhanHQ's official scrip master (segmentwise NSE_EQ + NSE_FNO, with fallback to compact CSV)
+    to map all 221 NSE symbols -> exact securityId & F&O lotSize.
     """
     inst_map = {}
     for idx_sym, info in INDEX_SECURITY_IDS.items():
         if idx_sym in symbols:
             inst_map[idx_sym] = info.copy()
 
+    eq_lookup = {}
+    lot_lookup = {}
+
+    # 1. Try DhanHQ v2 segmentwise instrument endpoints first (fast & authoritative)
     try:
-        resp = requests.get(SCRIP_MASTER_URL, timeout=30)
-        resp.raise_for_status()
-        df_m = pd.read_csv(io.StringIO(resp.text), low_memory=False)
-        df_m.columns = [c.strip() for c in df_m.columns]
+        r_eq = requests.get(f"{DHAN_BASE_URL}/instrument/NSE_EQ", headers=dhan_headers(), timeout=25)
+        r_fno = requests.get(f"{DHAN_BASE_URL}/instrument/NSE_FNO", headers=dhan_headers(), timeout=25)
+        if r_eq.status_code == 200 and len(r_eq.text) > 500:
+            df_eq = pd.read_csv(io.StringIO(r_eq.text), low_memory=False)
+            df_eq.columns = [c.strip() for c in df_eq.columns]
+            sym_col = "UNDERLYING_SYMBOL" if "UNDERLYING_SYMBOL" in df_eq.columns else ("SEM_TRADING_SYMBOL" if "SEM_TRADING_SYMBOL" in df_eq.columns else "SYMBOL_NAME")
+            id_col  = "SECURITY_ID" if "SECURITY_ID" in df_eq.columns else "SEM_SMST_SECURITY_ID"
+            ser_col = "SERIES" if "SERIES" in df_eq.columns else ("SEM_SERIES" if "SEM_SERIES" in df_eq.columns else None)
+            if ser_col:
+                df_eq = df_eq[df_eq[ser_col].astype(str).str.strip().str.upper().isin(["EQ", "NAN", ""])]
+            for _, row in df_eq.iterrows():
+                raw_s = str(row.get(sym_col, "")).strip().upper()
+                clean_s = raw_s[:-3] if raw_s.endswith("-EQ") else raw_s
+                sec_id = str(row.get(id_col, "")).strip().split(".")[0]
+                if clean_s and sec_id and clean_s not in eq_lookup:
+                    eq_lookup[clean_s] = sec_id
 
-        # Extract NSE Equity security IDs
-        eq_df = df_m[
-            (df_m["SEM_EXM_EXCH_ID"] == "NSE")
-            & (df_m["SEM_SEGMENT"] == "E")
-            & (df_m["SEM_INSTRUMENT_NAME"] == "EQUITY")
-            & (df_m["SEM_SERIES"] == "EQ")
-        ]
-        eq_lookup = dict(zip(eq_df["SEM_TRADING_SYMBOL"].astype(str).str.strip().str.upper(), eq_df["SEM_SMST_SECURITY_ID"].astype(str).str.strip()))
-
-        # Extract NSE F&O lot sizes from OPTSTK rows
-        opt_df = df_m[
-            (df_m["SEM_EXM_EXCH_ID"] == "NSE")
-            & (df_m["SEM_SEGMENT"] == "D")
-            & (df_m["SEM_INSTRUMENT_NAME"] == "OPTSTK")
-        ]
-        lot_lookup = {}
-        if not opt_df.empty and "SEM_CUSTOM_SYMBOL" in opt_df.columns:
-            opt_df = opt_df.copy()
-            opt_df["ROOT_SYM"] = opt_df["SEM_CUSTOM_SYMBOL"].astype(str).str.split().str[0].str.upper()
-            lot_lookup = opt_df.groupby("ROOT_SYM")["SEM_LOT_SIZE"].first().to_dict()
-
-        for sym in symbols:
-            if sym in inst_map:
-                continue
-            s_up = sym.upper().strip()
-            sec_id = eq_lookup.get(s_up)
-            if sec_id:
-                inst_map[sym] = {
-                    "securityId": sec_id,
-                    "exchangeSegment": "NSE_EQ",
-                    "instrument": "EQUITY",
-                    "lotSize": int(lot_lookup.get(s_up, 1)),
-                }
-        print(f"[MASTER] Mapped {len(inst_map)}/{len(symbols)} symbols from DhanHQ Scrip Master.")
+        if r_fno.status_code == 200 and len(r_fno.text) > 500:
+            df_fno = pd.read_csv(io.StringIO(r_fno.text), low_memory=False)
+            df_fno.columns = [c.strip() for c in df_fno.columns]
+            u_col = "UNDERLYING_SYMBOL" if "UNDERLYING_SYMBOL" in df_fno.columns else "SEM_CUSTOM_SYMBOL"
+            l_col = "LOT_SIZE" if "LOT_SIZE" in df_fno.columns else "SEM_LOT_SIZE"
+            if u_col in df_fno.columns and l_col in df_fno.columns:
+                df_fno = df_fno.copy()
+                df_fno["_ROOT"] = df_fno[u_col].astype(str).str.split().str[0].str.strip().str.upper()
+                lot_lookup = df_fno.groupby("_ROOT")[l_col].first().to_dict()
     except Exception as e:
-        print(f"[WARN] Failed to load DhanHQ Scrip Master CSV: {e}")
+        print(f"[INFO] Segmentwise instrument fetch note: {e}")
 
+    # 2. Fallback / supplement from compact api-scrip-master.csv (handles -EQ suffix & NaN series)
+    if len(eq_lookup) < 100:
+        try:
+            resp = requests.get(SCRIP_MASTER_URL, timeout=30)
+            resp.raise_for_status()
+            df_m = pd.read_csv(io.StringIO(resp.text), low_memory=False)
+            df_m.columns = [c.strip() for c in df_m.columns]
+            print(f"[MASTER] Compact CSV loaded: {len(df_m)} rows. Columns: {list(df_m.columns[:8])}")
+
+            eq_df = df_m[
+                (df_m["SEM_EXM_EXCH_ID"].astype(str).str.strip().str.upper() == "NSE")
+                & (df_m["SEM_SEGMENT"].astype(str).str.strip().str.upper() == "E")
+                & (df_m["SEM_INSTRUMENT_NAME"].astype(str).str.strip().str.upper() == "EQUITY")
+            ].copy()
+            # Prefer EQ series first when duplicates exist
+            eq_df["_is_eq"] = eq_df["SEM_SERIES"].astype(str).str.strip().str.upper() == "EQ"
+            eq_df = eq_df.sort_values("_is_eq", ascending=False)
+
+            for _, row in eq_df.iterrows():
+                raw_s = str(row["SEM_TRADING_SYMBOL"]).strip().upper()
+                clean_s = raw_s[:-3] if raw_s.endswith("-EQ") else raw_s
+                sec_id = str(row["SEM_SMST_SECURITY_ID"]).strip().split(".")[0]
+                if clean_s and sec_id and clean_s not in eq_lookup:
+                    eq_lookup[clean_s] = sec_id
+
+            opt_df = df_m[
+                (df_m["SEM_EXM_EXCH_ID"].astype(str).str.strip().str.upper() == "NSE")
+                & (df_m["SEM_SEGMENT"].astype(str).str.strip().str.upper() == "D")
+                & (df_m["SEM_INSTRUMENT_NAME"].astype(str).str.strip().str.upper() == "OPTSTK")
+            ]
+            if not opt_df.empty and "SEM_CUSTOM_SYMBOL" in opt_df.columns:
+                opt_df = opt_df.copy()
+                opt_df["ROOT_SYM"] = opt_df["SEM_CUSTOM_SYMBOL"].astype(str).str.split().str[0].str.strip().str.upper()
+                lot_lookup.update(opt_df.groupby("ROOT_SYM")["SEM_LOT_SIZE"].first().to_dict())
+        except Exception as e:
+            print(f"[WARN] Failed to load DhanHQ Scrip Master CSV: {e}")
+
+    for sym in symbols:
+        if sym in inst_map:
+            continue
+        s_up = sym.upper().strip()
+        sec_id = eq_lookup.get(s_up)
+        if sec_id:
+            inst_map[sym] = {
+                "securityId": sec_id,
+                "exchangeSegment": "NSE_EQ",
+                "instrument": "EQUITY",
+                "lotSize": int(float(lot_lookup.get(s_up, 1) or 1)),
+            }
+
+    missing = [s for s in symbols if s not in inst_map]
+    print(f"[MASTER] Mapped {len(inst_map)}/{len(symbols)} symbols from DhanHQ Scrip Master.")
+    if missing:
+        print(f"[MASTER] Unmapped ({len(missing)}): {missing[:15]}")
     return inst_map
 
 
@@ -241,8 +287,14 @@ def fetch_dhan_intraday_5m(inst_info: dict, days_back: int = 60) -> pd.DataFrame
         "toDate": to_dt,
     }
     try:
-        r = requests.post(f"{DHAN_BASE_URL}/charts/intraday", headers=dhan_headers(), json=payload, timeout=20)
-        if r.status_code != 200:
+        r = None
+        for attempt in range(3):
+            r = requests.post(f"{DHAN_BASE_URL}/charts/intraday", headers=dhan_headers(), json=payload, timeout=20)
+            if r.status_code == 429:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            break
+        if r is None or r.status_code != 200:
             return pd.DataFrame()
         data = r.json()
         ts = data.get("timestamp", [])
@@ -1142,7 +1194,7 @@ def main():
                 all_trades.extend(t_list)
             if idx_s % 25 == 0:
                 print(f"[PROGRESS] Simulated {idx_s}/{len(inst_map)} symbols...")
-            time.sleep(0.12)
+            time.sleep(0.25)
 
         all_trades = apply_5_slot_portfolio_cap(all_trades, MAX_CONCURRENT_SLOTS)
         out_xlsx = REPORTS_DIR / f"Dhan_Backtest_60D_Options_PnL_{today_str}.xlsx"
@@ -1176,7 +1228,7 @@ def main():
             continue
         t_list = run_symbol_simulation(sym, df_s, info, target_date=today_date, live_oc_cache=live_oc_cache)
         todays_trades.extend(t_list)
-        time.sleep(0.10)
+        time.sleep(0.22)
 
     todays_trades = apply_5_slot_portfolio_cap(todays_trades, MAX_CONCURRENT_SLOTS)
 
