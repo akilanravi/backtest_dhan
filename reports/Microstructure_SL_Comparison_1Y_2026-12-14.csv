@@ -1,0 +1,4 @@
+Variant,Daily_Cap_Mode,Total_Trades,Winning_Trades,Win_Rate_%,Initial_SL_Hits,SL_Hit_Rate_%,Avg_Loss_on_SL_Rs,Avg_Win_Rs,Profit_Factor,Gross_PnL_Rs,Total_Charges_Rs,Net_PnL_Rs,ITM_Net_PnL_Rs,OTM_Net_PnL_Rs,Max_Drawdown_Rs
+BASELINE,1L_DAILY_CAP,0,0,0.0,0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0
+MICRO_FILTER_ONLY,1L_DAILY_CAP,0,0,0.0,0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0
+MICRO_TIGHT_SL,1L_DAILY_CAP,0,0,0.0,0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0
