@@ -1164,4 +1164,5 @@ def build_variant_comparison_csv(variant_trades_map: dict, tag_lbl: str, today_s
     comp_csv = REPORTS_DIR / f"Microstructure_SL_Comparison_{tag_lbl}_{today_str}.csv"
     comp_df.to_csv(comp_csv, index=False)
     print(f"[CSV] Saved side-by-side comparison: {comp_csv}")
-    print(comp_df.to
+    print(comp_df.to_string(index=False))
+    return comp_df
