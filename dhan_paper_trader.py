@@ -22,7 +22,7 @@ DHAN_CLIENT_ID     = os.environ.get("DHAN_CLIENT_ID", "").strip()
 DHAN_ACCESS_TOKEN  = os.environ.get("DHAN_ACCESS_TOKEN", "").strip()
 TG_BOT_TOKEN       = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID         = os.environ.get("TG_CHAT_ID", "").strip()
-RUN_MODE           = os.environ.get("RUN_MODE", "live").strip().lower()  # "live", "backtest60d", "test"
+RUN_MODE           = os.environ.get("RUN_MODE", "live").strip().lower()  # "live", "backtest60d", "backtest1y", "test"
 
 DHAN_BASE_URL      = "https://api.dhan.co/v2"
 SCRIP_MASTER_URL   = "https://images.dhan.co/api-data/api-scrip-master.csv"
@@ -33,7 +33,7 @@ REPORTS_DIR        = Path("reports")
 REPORTS_DIR.mkdir(exist_ok=True)
 
 CAPITAL_PER_TRADE    = 20000.0   # Rs 20,000 per option slot (5 slots from Rs 1,00,000)
-DAILY_CAP_MODE       = os.environ.get("DAILY_CAP_MODE", "1L_DAILY_CAP").strip().upper()  # "1L_DAILY_CAP", "MAX_5_DAILY", "MAX_10_DAILY"
+DAILY_CAP_MODE       = os.environ.get("DAILY_CAP_MODE", "1L_DAILY_CAP").strip().upper()
 MAX_DAILY_BUDGET     = 100000.0  # Strict Rs 1,00,000 max total capital deployed per day
 MAX_TRADES_PER_DAY   = 2
 FIRST_ENTRY_HOUR     = 9
@@ -84,6 +84,15 @@ EMA20_LEN          = 20
 EMA20_MAX_ATR_DIST = 2.8
 
 USE_NIFTY_REGIME   = True
+
+# Market Microstructure Model Thresholds (OHLCV Proxies)
+MICRO_ROLL_WIN       = 20     # Rolling window for Roll implied spread & Amihud Lambda
+MICRO_GM_MAX_TR_ATR  = 2.20   # Glosten-Milgrom: skip if signal bar range > 2.2x ATR (news/spread spike)
+MICRO_KYLE_MAX_RATIO = 2.50   # Kyle's Lambda: skip if Amihud illiquidity > 2.5x 20-bar median
+MICRO_TIGHT_SL_MULT  = 0.45   # Tightened ATR SL multiplier (down from 0.75)
+MICRO_TIGHT_MAX_ATR  = 1.15   # Tightened max SL cap (down from 1.75)
+MICRO_TIGHT_RST_ATR  = 0.80   # Tightened reset SL (down from 1.20)
+MICRO_ROLL_FLOOR_MUL = 1.25   # Roll Model floor: minimum SL distance >= 1.25 * implied bid-ask bounce spread
 
 # Post-Target Trailing & Breakeven Lock Parameters
 BE_LOCK            = True
@@ -188,10 +197,6 @@ def dhan_headers() -> dict:
 
 
 def load_dhan_instrument_map(symbols: list) -> dict:
-    """
-    Fetches DhanHQ's official scrip master (segmentwise NSE_EQ + NSE_FNO, with fallback to compact CSV)
-    to map all 221 NSE symbols -> exact securityId & F&O lotSize.
-    """
     inst_map = {}
     for idx_sym, info in INDEX_SECURITY_IDS.items():
         if idx_sym in symbols:
@@ -200,7 +205,6 @@ def load_dhan_instrument_map(symbols: list) -> dict:
     eq_lookup = {}
     lot_lookup = {}
 
-    # 1. Try DhanHQ v2 segmentwise instrument endpoints first (fast & authoritative)
     try:
         r_eq = requests.get(f"{DHAN_BASE_URL}/instrument/NSE_EQ", headers=dhan_headers(), timeout=25)
         r_fno = requests.get(f"{DHAN_BASE_URL}/instrument/NSE_FNO", headers=dhan_headers(), timeout=25)
@@ -231,21 +235,18 @@ def load_dhan_instrument_map(symbols: list) -> dict:
     except Exception as e:
         print(f"[INFO] Segmentwise instrument fetch note: {e}")
 
-    # 2. Fallback / supplement from compact api-scrip-master.csv (handles -EQ suffix & NaN series)
     if len(eq_lookup) < 100:
         try:
             resp = requests.get(SCRIP_MASTER_URL, timeout=30)
             resp.raise_for_status()
             df_m = pd.read_csv(io.StringIO(resp.text), low_memory=False)
             df_m.columns = [c.strip() for c in df_m.columns]
-            print(f"[MASTER] Compact CSV loaded: {len(df_m)} rows. Columns: {list(df_m.columns[:8])}")
 
             eq_df = df_m[
                 (df_m["SEM_EXM_EXCH_ID"].astype(str).str.strip().str.upper() == "NSE")
                 & (df_m["SEM_SEGMENT"].astype(str).str.strip().str.upper() == "E")
                 & (df_m["SEM_INSTRUMENT_NAME"].astype(str).str.strip().str.upper() == "EQUITY")
             ].copy()
-            # Prefer EQ series first when duplicates exist
             eq_df["_is_eq"] = eq_df["SEM_SERIES"].astype(str).str.strip().str.upper() == "EQ"
             eq_df = eq_df.sort_values("_is_eq", ascending=False)
 
@@ -281,15 +282,11 @@ def load_dhan_instrument_map(symbols: list) -> dict:
                 "lotSize": int(float(lot_lookup.get(s_up, 1) or 1)),
             }
 
-    missing = [s for s in symbols if s not in inst_map]
     print(f"[MASTER] Mapped {len(inst_map)}/{len(symbols)} symbols from DhanHQ Scrip Master.")
-    if missing:
-        print(f"[MASTER] Unmapped ({len(missing)}): {missing[:15]}")
     return inst_map
 
 
 def _fetch_dhan_single_window(inst_info: dict, from_str: str, to_str: str) -> pd.DataFrame:
-    """Fetches a single <= 90-day window of 5m candles from DhanHQ v2 (/v2/charts/intraday)."""
     payload = {
         "securityId": str(inst_info["securityId"]),
         "exchangeSegment": inst_info["exchangeSegment"],
@@ -328,11 +325,6 @@ def _fetch_dhan_single_window(inst_info: dict, from_str: str, to_str: str) -> pd
 
 
 def fetch_dhan_intraday_5m(inst_info: dict, days_back: int = 60) -> pd.DataFrame:
-    """
-    Fetches official NSE 5-minute OHLCV candles from DhanHQ v2 (/v2/charts/intraday).
-    Automatically splits requests > 85 days into sequential 85-day chunks (since DhanHQ v2
-    caps each single intraday poll at 90 days while storing up to 5 years of 5m history).
-    """
     now_ist = datetime.now(IST)
     end_dt  = now_ist + timedelta(days=1)
     start_dt = now_ist - timedelta(days=days_back)
@@ -359,10 +351,6 @@ def fetch_dhan_intraday_5m(inst_info: dict, days_back: int = 60) -> pd.DataFrame
 
 
 def fetch_live_dhan_option_chain(inst_info: dict, side: str) -> dict:
-    """
-    Fetches live Option Chain LTP & Greeks (Delta) from DhanHQ v2 (/v2/optionchain)
-    for ITM (~0.70 Delta), ATM (~0.50 Delta), and OTM (~0.30 Delta) strikes!
-    """
     seg = "IDX_I" if inst_info["exchangeSegment"] == "IDX_I" else "NSE_EQ"
     scrip = int(inst_info["securityId"])
     try:
@@ -441,7 +429,6 @@ def get_strike_for_delta(spot: float, dte_days: float, iv: float, side: str, tar
 
 
 def calc_indian_option_charges(buy_val: float, sell_val: float) -> dict:
-    """Exact NSE Options brokerage (Rs 40 round-trip) + STT (0.10%) + Exchange Txn + SEBI + Stamp + 18% GST."""
     brokerage = 40.0
     turnover  = buy_val + sell_val
     stt       = round(sell_val * 0.001, 2)
@@ -458,10 +445,6 @@ def calc_indian_option_charges(buy_val: float, sell_val: float) -> dict:
 
 
 def compute_option_pnl_legs(spot_entry: float, spot_exit: float, hold_mins: float, iv: float, side: str, lot_size: int, live_oc: dict = None) -> dict:
-    """
-    Computes ITM (0.70), ATM (0.50), and OTM (0.30) option P&L using live DhanHQ Option Chain LTPs
-    when available in live mode, or calibrated Black-Scholes with exact NSE lot sizing in historical mode.
-    """
     dte_entry = 4.5
     dte_exit  = max(dte_entry - (hold_mins / (60.0 * 24.0)), 0.1)
     lot = max(1, int(lot_size))
@@ -471,7 +454,6 @@ def compute_option_pnl_legs(spot_entry: float, spot_exit: float, hold_mins: floa
         if live_oc and label in live_oc:
             strike  = live_oc[label]["strike"]
             opt_ent = live_oc[label]["ltp"]
-            # Project exit premium via delta/BS change from spot_entry -> spot_exit
             bs_ent  = bs_option_price(spot_entry, strike, dte_entry, iv, side)
             bs_ext  = bs_option_price(spot_exit,  strike, dte_exit,  iv, side)
             opt_ext = max(0.50, round(opt_ent + (bs_ext - bs_ent), 2))
@@ -480,7 +462,6 @@ def compute_option_pnl_legs(spot_entry: float, spot_exit: float, hold_mins: floa
             opt_ent = round(bs_option_price(spot_entry, strike, dte_entry, iv, side), 2)
             opt_ext = round(bs_option_price(spot_exit,  strike, dte_exit,  iv, side), 2)
 
-        # Size in exact NSE lot multiples nearest to CAPITAL_PER_TRADE (minimum 1 lot)
         num_lots = max(1, int(round(CAPITAL_PER_TRADE / max(opt_ent * lot, 1.0))))
         qty      = num_lots * lot
         buy_val  = round(qty * opt_ent, 2)
@@ -510,7 +491,7 @@ def compute_option_pnl_legs(spot_entry: float, spot_exit: float, hold_mins: floa
 
 
 # ==========================================
-# 5. INDICATOR & EXACT MYSCRIPT STRATEGY ENGINE
+# 5. INDICATOR, MICROSTRUCTURE & STRATEGY ENGINE
 # ==========================================
 def wilder_rma(series: pd.Series, length: int) -> pd.Series:
     return series.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean()
@@ -587,7 +568,7 @@ def prepare_symbol_df(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy().sort_values("datetime").reset_index(drop=True)
     df["date"] = df["datetime"].dt.date
 
-    # Daily CPR from previous trading day (matches request.security("D", ...[1]))
+    # Daily CPR from previous trading day
     daily = df.groupby("date").agg(d_high=("high", "max"), d_low=("low", "min"), d_close=("close", "last")).reset_index()
     daily["prev_h"] = daily["d_high"].shift(1)
     daily["prev_l"] = daily["d_low"].shift(1)
@@ -608,19 +589,33 @@ def prepare_symbol_df(df: pd.DataFrame) -> pd.DataFrame:
     df["ema20"] = df["close"].ewm(span=EMA20_LEN, adjust=False).mean()
     df["st_val"], df["st_dir"] = calc_supertrend(df["high"], df["low"], df["close"], ST_PERIOD, ST_FACTOR)
 
-    log_ret = np.log(df["close"] / df["close"].shift(1))
-    df["iv"] = (log_ret.rolling(75).std() * np.sqrt(75 * 252)).fillna(0.24).clip(0.14, 0.75)
+    # --- MARKET MICROSTRUCTURE PROXIES ---
+    # 1. Roll Model Implied Bounce Spread: s = 2 * sqrt(max(-Cov(dP_t, dP_{t-1}), 0))
+    dp = df["close"].diff()
+    roll_cov = dp.rolling(MICRO_ROLL_WIN).cov(dp.shift(1))
+    df["roll_spread"] = (2.0 * np.sqrt((-roll_cov).clip(lower=0.0))).fillna(0.0)
 
+    # 2. Glosten-Milgrom Adverse Selection Proxy: bar range spike relative to ATR
+    df["gm_range_ratio"] = (df["atr1"] / df["atr"].replace(0, np.nan)).fillna(1.0)
+
+    # 3. Kyle's Lambda Proxy (Amihud Illiquidity Ratio vs 20-bar median)
     has_vol = df["volume"].sum() > 0
     df["has_vol"] = has_vol
     if has_vol:
         df["vol_sma"] = df["volume"].rolling(20).mean()
         hlc3 = (df["high"] + df["low"] + df["close"]) / 3.0
         df["vwap"] = (hlc3 * df["volume"]).groupby(df["date"]).cumsum() / df["volume"].groupby(df["date"]).cumsum().replace(0, np.nan)
+        amihud_raw = (dp.abs() / df["close"].replace(0, np.nan)) / df["volume"].replace(0, np.nan)
+        amihud_med = amihud_raw.rolling(MICRO_ROLL_WIN).median().replace(0, np.nan)
+        df["kyle_lambda_ratio"] = (amihud_raw / amihud_med).fillna(1.0)
     else:
         df["vol_sma"] = np.nan
         hlc3 = (df["high"] + df["low"] + df["close"]) / 3.0
         df["vwap"] = hlc3.groupby(df["date"]).expanding().mean().reset_index(level=0, drop=True)
+        df["kyle_lambda_ratio"] = 1.0
+
+    log_ret = np.log(df["close"] / df["close"].shift(1))
+    df["iv"] = (log_ret.rolling(75).std() * np.sqrt(75 * 252)).fillna(0.24).clip(0.14, 0.75)
 
     atr_sum = df["atr1"].rolling(CHOP_LEN).sum()
     hl_span = (df["high"].rolling(CHOP_LEN).max() - df["low"].rolling(CHOP_LEN).min()).clip(lower=0.0001)
@@ -647,50 +642,75 @@ def prepare_symbol_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, target_date=None, live_oc_cache: dict = None, nifty_regime_df: pd.DataFrame = None) -> list:
+def run_symbol_simulation(
+    sym: str,
+    df_raw: pd.DataFrame,
+    inst_info: dict,
+    target_date=None,
+    live_oc_cache: dict = None,
+    nifty_regime_df: pd.DataFrame = None,
+    prepared_df: pd.DataFrame = None,
+    micro_mode: str = "BASELINE",
+) -> list:
     """
-    Runs 1:1 synchronized bar-by-bar simulation matching 1_Master_Strategy_Plus_Box5.pine.
+    Runs synchronized bar-by-bar simulation.
+    micro_mode options:
+      - "BASELINE"          : Original ATR_SL_MULT=0.75, no microstructure filters
+      - "MICRO_FILTER_ONLY" : Original ATR_SL_MULT=0.75 + Glosten-Milgrom & Kyle's Lambda filters
+      - "MICRO_TIGHT_SL"    : Tighter ATR_SL_MULT=0.45 floored by Roll Model spread + Glosten-Milgrom & Kyle's Lambda filters
     """
-    df = prepare_symbol_df(df_raw)
+    df = prepared_df if prepared_df is not None else prepare_symbol_df(df_raw)
     if len(df) < 40:
         return []
-    if nifty_regime_df is not None and not nifty_regime_df.empty and sym != "NIFTY":
-        df = pd.merge_asof(df, nifty_regime_df[["datetime", "nifty_bull", "nifty_bear"]], on="datetime", direction="backward")
-    else:
-        df["nifty_bull"] = True
-        df["nifty_bear"] = True
+    if "nifty_bull" not in df.columns:
+        if nifty_regime_df is not None and not nifty_regime_df.empty and sym != "NIFTY":
+            df = pd.merge_asof(df, nifty_regime_df[["datetime", "nifty_bull", "nifty_bear"]], on="datetime", direction="backward")
+        else:
+            df = df.copy()
+            df["nifty_bull"] = True
+            df["nifty_bear"] = True
+
+    use_micro_filters = micro_mode in ("MICRO_FILTER_ONLY", "MICRO_TIGHT_SL")
+    use_tight_sl      = micro_mode == "MICRO_TIGHT_SL"
+
+    sl_mult    = MICRO_TIGHT_SL_MULT if use_tight_sl else ATR_SL_MULT
+    sl_max_atr = MICRO_TIGHT_MAX_ATR if use_tight_sl else 1.75
+    sl_rst_atr = MICRO_TIGHT_RST_ATR if use_tight_sl else 1.20
 
     tier_name, tgt_pct, rec_strike = get_symbol_tier_info(sym)
     lot_size = int(inst_info.get("lotSize", 1))
 
     n = len(df)
-    highs  = df["high"].to_numpy()
-    lows   = df["low"].to_numpy()
-    opens  = df["open"].to_numpy()
-    closes = df["close"].to_numpy()
-    vols   = df["volume"].to_numpy()
-    atrs   = df["atr"].to_numpy()
-    st_v   = df["st_val"].to_numpy()
-    st_d   = df["st_dir"].to_numpy()
-    adxs   = df["adx"].to_numpy()
-    rsis   = df["rsi"].to_numpy()
-    ema20s = df["ema20"].to_numpy()
-    n_bull = df["nifty_bull"].fillna(True).to_numpy()
-    n_bear = df["nifty_bear"].fillna(True).to_numpy()
-    dip    = df["di_plus"].to_numpy()
-    dim    = df["di_minus"].to_numpy()
-    vwaps  = df["vwap"].to_numpy()
-    chops  = df["chop"].to_numpy()
-    bsf    = df["bars_since_flip"].to_numpy()
-    vsma   = df["vol_sma"].to_numpy()
-    cpr_t  = df["cpr_top"].to_numpy()
-    cpr_b  = df["cpr_bot"].to_numpy()
-    htf_d  = df["conf_st_dir"].to_numpy()
-    htf_e  = df["conf_ema"].to_numpy()
-    htf_c  = df["conf_close"].to_numpy()
-    ivs    = df["iv"].to_numpy()
-    dts    = df["datetime"].tolist()
-    dates  = df["date"].tolist()
+    highs   = df["high"].to_numpy()
+    lows    = df["low"].to_numpy()
+    opens   = df["open"].to_numpy()
+    closes  = df["close"].to_numpy()
+    vols    = df["volume"].to_numpy()
+    atrs    = df["atr"].to_numpy()
+    st_v    = df["st_val"].to_numpy()
+    st_d    = df["st_dir"].to_numpy()
+    adxs    = df["adx"].to_numpy()
+    rsis    = df["rsi"].to_numpy()
+    ema20s  = df["ema20"].to_numpy()
+    n_bull  = df["nifty_bull"].fillna(True).to_numpy()
+    n_bear  = df["nifty_bear"].fillna(True).to_numpy()
+    dip     = df["di_plus"].to_numpy()
+    dim     = df["di_minus"].to_numpy()
+    vwaps   = df["vwap"].to_numpy()
+    chops   = df["chop"].to_numpy()
+    bsf     = df["bars_since_flip"].to_numpy()
+    vsma    = df["vol_sma"].to_numpy()
+    cpr_t   = df["cpr_top"].to_numpy()
+    cpr_b   = df["cpr_bot"].to_numpy()
+    htf_d   = df["conf_st_dir"].to_numpy()
+    htf_e   = df["conf_ema"].to_numpy()
+    htf_c   = df["conf_close"].to_numpy()
+    ivs     = df["iv"].to_numpy()
+    rolls   = df["roll_spread"].to_numpy()
+    gm_rat  = df["gm_range_ratio"].to_numpy()
+    kl_rat  = df["kyle_lambda_ratio"].to_numpy()
+    dts     = df["datetime"].tolist()
+    dates   = df["date"].tolist()
     has_vol = bool(df["has_vol"].iloc[0])
 
     last_sh, sh_broken = np.nan, False
@@ -765,135 +785,153 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
         is_eod_bar    = (hr == EOD_HOUR and mn >= EOD_MIN) or (hr > EOD_HOUR)
 
         # ------------------------------------------
-        # A. CHECK ENTRIES FIRST (MATCHING MYSCRIPT SECTION 11)
+        # A. CHECK ENTRIES FIRST
         # ------------------------------------------
         if trade_state == 0 and in_entry_time and daily_trades < MAX_TRADES_PER_DAY and not is_eod_bar:
             if not np.isnan(atrs[i - 1]) and not np.isnan(cpr_t[i - 1]) and not np.isnan(st_v[i - 1]):
-                cpr_w_pct  = ((cpr_t[i - 1] - cpr_b[i - 1]) / closes[i - 1]) * 100.0
-                vwap_d_pct = (abs(closes[i - 1] - vwaps[i - 1]) / closes[i - 1]) * 100.0
+                # Microstructure Adverse-Selection & Liquidity Gate (Glosten-Milgrom + Kyle's Lambda)
+                micro_ok = True
+                if use_micro_filters:
+                    gm_ok   = gm_rat[i - 1] <= MICRO_GM_MAX_TR_ATR
+                    kyle_ok = (not has_vol) or (kl_rat[i - 1] <= MICRO_KYLE_MAX_RATIO)
+                    micro_ok = gm_ok and kyle_ok
 
-                chop_ok = (not USE_CHOP_IDX) or (chops[i - 1] < CHOP_MAX)
-                cool_ok = (not USE_ST_COOL) or (bsf[i - 1] >= ST_MIN_BARS)
-                cprw_ok = (not USE_CPR_WIDTH) or (cpr_w_pct <= MAX_CPR_PCT)
-                vwpd_ok = vwap_d_pct >= MIN_VWAP_DIST
+                if micro_ok:
+                    cpr_w_pct  = ((cpr_t[i - 1] - cpr_b[i - 1]) / closes[i - 1]) * 100.0
+                    vwap_d_pct = (abs(closes[i - 1] - vwaps[i - 1]) / closes[i - 1]) * 100.0
 
-                is_choppy_mkt  = not (chop_ok and cool_ok and cprw_ok and vwpd_ok)
-                is_choppy_flip = not (cprw_ok and vwpd_ok)
+                    chop_ok = (not USE_CHOP_IDX) or (chops[i - 1] < CHOP_MAX)
+                    cool_ok = (not USE_ST_COOL) or (bsf[i - 1] >= ST_MIN_BARS)
+                    cprw_ok = (not USE_CPR_WIDTH) or (cpr_w_pct <= MAX_CPR_PCT)
+                    vwpd_ok = vwap_d_pct >= MIN_VWAP_DIST
 
-                htf_bull = (not USE_HTF) or (np.isnan(htf_d[i - 1])) or ((htf_d[i - 1] == -1) and (htf_c[i - 1] > htf_e[i - 1]))
-                htf_bear = (not USE_HTF) or (np.isnan(htf_d[i - 1])) or ((htf_d[i - 1] == 1)  and (htf_c[i - 1] < htf_e[i - 1]))
+                    is_choppy_mkt  = not (chop_ok and cool_ok and cprw_ok and vwpd_ok)
+                    is_choppy_flip = not (cprw_ok and vwpd_ok)
 
-                vol_ok   = (not USE_VOL) or (not has_vol) or (np.isnan(vsma[i - 2])) or (vols[i - 2] >= vsma[i - 2] * VOL_MULT)
-                adx_base = (adxs[i - 1] >= ADX_MIN) and (not ADX_RISING or adxs[i - 1] > adxs[i - 2])
-                adx_ce   = (not USE_ADX) or (adx_base and dip[i - 1] > dim[i - 1])
-                adx_pe   = (not USE_ADX) or (adx_base and dim[i - 1] > dip[i - 1])
+                    htf_bull = (not USE_HTF) or (np.isnan(htf_d[i - 1])) or ((htf_d[i - 1] == -1) and (htf_c[i - 1] > htf_e[i - 1]))
+                    htf_bear = (not USE_HTF) or (np.isnan(htf_d[i - 1])) or ((htf_d[i - 1] == 1)  and (htf_c[i - 1] < htf_e[i - 1]))
 
-                cpr_ce   = (not USE_CPR) or (closes[i - 1] > cpr_t[i - 1])
-                cpr_pe   = (not USE_CPR) or (closes[i - 1] < cpr_b[i - 1])
-                vwap_ce  = closes[i - 1] > vwaps[i - 1]
-                vwap_pe  = closes[i - 1] < vwaps[i - 1]
+                    vol_ok   = (not USE_VOL) or (not has_vol) or (np.isnan(vsma[i - 2])) or (vols[i - 2] >= vsma[i - 2] * VOL_MULT)
+                    adx_base = (adxs[i - 1] >= ADX_MIN) and (not ADX_RISING or adxs[i - 1] > adxs[i - 2])
+                    adx_ce   = (not USE_ADX) or (adx_base and dip[i - 1] > dim[i - 1])
+                    adx_pe   = (not USE_ADX) or (adx_base and dim[i - 1] > dip[i - 1])
 
-                # Anti-Stop-Loss Shields: RSI Sweet-Spot, 20 EMA Slope + Stretch Cap, NIFTY Regime
-                rsi_ce   = (not USE_RSI_FILTER) or (not np.isnan(rsis[i - 1]) and (RSI_CE_MIN <= rsis[i - 1] <= RSI_CE_MAX))
-                rsi_pe   = (not USE_RSI_FILTER) or (not np.isnan(rsis[i - 1]) and (RSI_PE_MIN <= rsis[i - 1] <= RSI_PE_MAX))
+                    cpr_ce   = (not USE_CPR) or (closes[i - 1] > cpr_t[i - 1])
+                    cpr_pe   = (not USE_CPR) or (closes[i - 1] < cpr_b[i - 1])
+                    vwap_ce  = closes[i - 1] > vwaps[i - 1]
+                    vwap_pe  = closes[i - 1] < vwaps[i - 1]
 
-                ema_ce   = (not USE_EMA20_FILTER) or (
-                    not np.isnan(ema20s[i - 1])
-                    and (closes[i - 1] > ema20s[i - 1])
-                    and (ema20s[i - 1] > ema20s[i - 2])
-                    and ((closes[i - 1] - ema20s[i - 1]) <= atrs[i - 1] * EMA20_MAX_ATR_DIST)
-                )
-                ema_pe   = (not USE_EMA20_FILTER) or (
-                    not np.isnan(ema20s[i - 1])
-                    and (closes[i - 1] < ema20s[i - 1])
-                    and (ema20s[i - 1] < ema20s[i - 2])
-                    and ((ema20s[i - 1] - closes[i - 1]) <= atrs[i - 1] * EMA20_MAX_ATR_DIST)
-                )
+                    rsi_ce   = (not USE_RSI_FILTER) or (not np.isnan(rsis[i - 1]) and (RSI_CE_MIN <= rsis[i - 1] <= RSI_CE_MAX))
+                    rsi_pe   = (not USE_RSI_FILTER) or (not np.isnan(rsis[i - 1]) and (RSI_PE_MIN <= rsis[i - 1] <= RSI_PE_MAX))
 
-                mkt_ce   = (not USE_NIFTY_REGIME) or bool(n_bull[i - 1])
-                mkt_pe   = (not USE_NIFTY_REGIME) or bool(n_bear[i - 1])
-                shield_ce = rsi_ce and ema_ce and mkt_ce
-                shield_pe = rsi_pe and ema_pe and mkt_pe
+                    ema_ce   = (not USE_EMA20_FILTER) or (
+                        not np.isnan(ema20s[i - 1])
+                        and (closes[i - 1] > ema20s[i - 1])
+                        and (ema20s[i - 1] > ema20s[i - 2])
+                        and ((closes[i - 1] - ema20s[i - 1]) <= atrs[i - 1] * EMA20_MAX_ATR_DIST)
+                    )
+                    ema_pe   = (not USE_EMA20_FILTER) or (
+                        not np.isnan(ema20s[i - 1])
+                        and (closes[i - 1] < ema20s[i - 1])
+                        and (ema20s[i - 1] < ema20s[i - 2])
+                        and ((ema20s[i - 1] - closes[i - 1]) <= atrs[i - 1] * EMA20_MAX_ATR_DIST)
+                    )
 
-                # 1. RETEST
-                c1_rng  = highs[i - 2] - lows[i - 2]
-                c1_body = abs(closes[i - 2] - opens[i - 2])
-                c1_mid  = (highs[i - 2] + lows[i - 2]) / 2.0
+                    mkt_ce   = (not USE_NIFTY_REGIME) or bool(n_bull[i - 1])
+                    mkt_pe   = (not USE_NIFTY_REGIME) or bool(n_bear[i - 1])
+                    shield_ce = rsi_ce and ema_ce and mkt_ce
+                    shield_pe = rsi_pe and ema_pe and mkt_pe
 
-                imp_ce  = (closes[i - 2] > opens[i - 2]) and (closes[i - 2] > st_v[i - 2]) and (c1_body >= atrs[i - 2] * C1_MIN_ATR) and (c1_body >= c1_rng * C1_BODY_RATIO) and vol_ok
-                imp_pe  = (closes[i - 2] < opens[i - 2]) and (closes[i - 2] < st_v[i - 2]) and (c1_body >= atrs[i - 2] * C1_MIN_ATR) and (c1_body >= c1_rng * C1_BODY_RATIO) and vol_ok
+                    # 1. RETEST
+                    c1_rng  = highs[i - 2] - lows[i - 2]
+                    c1_body = abs(closes[i - 2] - opens[i - 2])
+                    c1_mid  = (highs[i - 2] + lows[i - 2]) / 2.0
 
-                ret_ce  = imp_ce and (closes[i - 1] >= c1_mid) and (lows[i - 1] >= lows[i - 2]) and (st_d[i - 1] == -1) and cpr_ce and vwap_ce and adx_ce and (not is_choppy_mkt) and htf_bull and shield_ce
-                ret_pe  = imp_pe and (closes[i - 1] <= c1_mid) and (highs[i - 1] <= highs[i - 2]) and (st_d[i - 1] == 1)  and cpr_pe and vwap_pe and adx_pe and (not is_choppy_mkt) and htf_bear and shield_pe
+                    imp_ce  = (closes[i - 2] > opens[i - 2]) and (closes[i - 2] > st_v[i - 2]) and (c1_body >= atrs[i - 2] * C1_MIN_ATR) and (c1_body >= c1_rng * C1_BODY_RATIO) and vol_ok
+                    imp_pe  = (closes[i - 2] < opens[i - 2]) and (closes[i - 2] < st_v[i - 2]) and (c1_body >= atrs[i - 2] * C1_MIN_ATR) and (c1_body >= c1_rng * C1_BODY_RATIO) and vol_ok
 
-                # 2. SMC OB (fills on bar close in Pine -> checked on bar i close, exits start on i+1)
-                ob_ce   = (not bull_ob_used) and (not np.isnan(bull_ob_top)) and (i <= bull_ob_exp) and (lows[i] <= bull_ob_top) and (closes[i] > bull_ob_bot) and (closes[i] > opens[i]) and (st_d[i] == -1) and (closes[i] > vwaps[i]) and adx_ce and cpr_ce and (not is_choppy_mkt) and htf_bull and shield_ce
-                ob_pe   = (not bear_ob_used) and (not np.isnan(bear_ob_top)) and (i <= bear_ob_exp) and (highs[i] >= bear_ob_bot) and (closes[i] < bear_ob_top) and (closes[i] < opens[i]) and (st_d[i] == 1)  and (closes[i] < vwaps[i]) and adx_pe and cpr_pe and (not is_choppy_mkt) and htf_bear and shield_pe
+                    ret_ce  = imp_ce and (closes[i - 1] >= c1_mid) and (lows[i - 1] >= lows[i - 2]) and (st_d[i - 1] == -1) and cpr_ce and vwap_ce and adx_ce and (not is_choppy_mkt) and htf_bull and shield_ce
+                    ret_pe  = imp_pe and (closes[i - 1] <= c1_mid) and (highs[i - 1] <= highs[i - 2]) and (st_d[i - 1] == 1)  and cpr_pe and vwap_pe and adx_pe and (not is_choppy_mkt) and htf_bear and shield_pe
 
-                # 3. FLIP50
-                age_up  = (i - 1) - flip_bar_up
-                age_dn  = (i - 1) - flip_bar_dn
-                flp_ce  = USE_FLIP_50 and (not flip_up_used) and (not flip_up_broke) and (FLIP_MIN_BARS <= age_up <= FLIP_MAX_BARS) and (st_d[i - 1] == -1) and (lows[i - 1] <= flip_mid_up + atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] > flip_mid_up) and (closes[i - 1] > opens[i - 1]) and cpr_ce and vwap_ce and (dip[i - 1] > dim[i - 1]) and (not is_choppy_flip) and htf_bull and shield_ce
-                flp_pe  = USE_FLIP_50 and (not flip_dn_used) and (not flip_dn_broke) and (FLIP_MIN_BARS <= age_dn <= FLIP_MAX_BARS) and (st_d[i - 1] == 1)  and (highs[i - 1] >= flip_mid_dn - atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] < flip_mid_dn) and (closes[i - 1] < opens[i - 1]) and cpr_pe and vwap_pe and (dim[i - 1] > dip[i - 1]) and (not is_choppy_flip) and htf_bear and shield_pe
+                    # 2. SMC OB
+                    ob_ce   = (not bull_ob_used) and (not np.isnan(bull_ob_top)) and (i <= bull_ob_exp) and (lows[i] <= bull_ob_top) and (closes[i] > bull_ob_bot) and (closes[i] > opens[i]) and (st_d[i] == -1) and (closes[i] > vwaps[i]) and adx_ce and cpr_ce and (not is_choppy_mkt) and htf_bull and shield_ce
+                    ob_pe   = (not bear_ob_used) and (not np.isnan(bear_ob_top)) and (i <= bear_ob_exp) and (highs[i] >= bear_ob_bot) and (closes[i] < bear_ob_top) and (closes[i] < opens[i]) and (st_d[i] == 1)  and (closes[i] < vwaps[i]) and adx_pe and cpr_pe and (not is_choppy_mkt) and htf_bear and shield_pe
 
-                if ret_ce or ob_ce or flp_ce:
-                    is_ob = (not ret_ce) and ob_ce
-                    trade_state   = 1
-                    entry_side    = "CE"
-                    entry_setup   = "RETEST" if ret_ce else ("SMC OB" if is_ob else "FLIP50")
-                    entry_px      = float(closes[i]) if is_ob else float(opens[i])
-                    atr_ref       = float(atrs[i]) if is_ob else float(atrs[i - 1])
-                    buf           = atr_ref * ATR_SL_MULT
-                    if is_ob:
-                        bull_ob_used  = True
-                        sl_px         = float(bull_ob_bot) - buf
-                        entry_at_open = False
-                    else:
-                        if entry_setup == "FLIP50":
-                            flip_up_used = True
-                        sl_px         = min(float(lows[i - 1]), float(lows[i - 2])) - buf
-                        entry_at_open = False
-                    if sl_px >= entry_px or (entry_px - sl_px) > (atr_ref * 1.75):
-                        sl_px = entry_px - (atr_ref * 1.2)
-                    tp_px         = entry_px * (1.0 + tgt_pct / 100.0)
-                    tp_reached    = False
-                    is_trailing   = False
-                    peak_px       = entry_px
-                    entry_dt      = dt
-                    entry_iv      = float(ivs[i - 1])
-                    entry_bar_idx = i
-                    daily_trades += 1
+                    # 3. FLIP50
+                    age_up  = (i - 1) - flip_bar_up
+                    age_dn  = (i - 1) - flip_bar_dn
+                    flp_ce  = USE_FLIP_50 and (not flip_up_used) and (not flip_up_broke) and (FLIP_MIN_BARS <= age_up <= FLIP_MAX_BARS) and (st_d[i - 1] == -1) and (lows[i - 1] <= flip_mid_up + atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] > flip_mid_up) and (closes[i - 1] > opens[i - 1]) and cpr_ce and vwap_ce and (dip[i - 1] > dim[i - 1]) and (not is_choppy_flip) and htf_bull and shield_ce
+                    flp_pe  = USE_FLIP_50 and (not flip_dn_used) and (not flip_dn_broke) and (FLIP_MIN_BARS <= age_dn <= FLIP_MAX_BARS) and (st_d[i - 1] == 1)  and (highs[i - 1] >= flip_mid_dn - atrs[i - 1] * FLIP_TOUCH_TOL) and (closes[i - 1] < flip_mid_dn) and (closes[i - 1] < opens[i - 1]) and cpr_pe and vwap_pe and (dim[i - 1] > dip[i - 1]) and (not is_choppy_flip) and htf_bear and shield_pe
 
-                elif ret_pe or ob_pe or flp_pe:
-                    is_ob = (not ret_pe) and ob_pe
-                    trade_state   = -1
-                    entry_side    = "PE"
-                    entry_setup   = "RETEST" if ret_pe else ("SMC OB" if is_ob else "FLIP50")
-                    entry_px      = float(closes[i]) if is_ob else float(opens[i])
-                    atr_ref       = float(atrs[i]) if is_ob else float(atrs[i - 1])
-                    buf           = atr_ref * ATR_SL_MULT
-                    if is_ob:
-                        bear_ob_used  = True
-                        sl_px         = float(bear_ob_top) + buf
-                        entry_at_open = False
-                    else:
-                        if entry_setup == "FLIP50":
-                            flip_dn_used = True
-                        sl_px         = max(float(highs[i - 1]), float(highs[i - 2])) + buf
-                        entry_at_open = False
-                    if sl_px <= entry_px or (sl_px - entry_px) > (atr_ref * 1.75):
-                        sl_px = entry_px + (atr_ref * 1.2)
-                    tp_px         = entry_px * (1.0 - tgt_pct / 100.0)
-                    tp_reached    = False
-                    is_trailing   = False
-                    peak_px       = entry_px
-                    entry_dt      = dt
-                    entry_iv      = float(ivs[i - 1])
-                    entry_bar_idx = i
-                    daily_trades += 1
+                    if ret_ce or ob_ce or flp_ce:
+                        is_ob = (not ret_ce) and ob_ce
+                        trade_state   = 1
+                        entry_side    = "CE"
+                        entry_setup   = "RETEST" if ret_ce else ("SMC OB" if is_ob else "FLIP50")
+                        entry_px      = float(closes[i]) if is_ob else float(opens[i])
+                        atr_ref       = float(atrs[i]) if is_ob else float(atrs[i - 1])
+                        roll_ref      = float(rolls[i]) if is_ob else float(rolls[i - 1])
+                        buf           = atr_ref * sl_mult
+                        if is_ob:
+                            bull_ob_used  = True
+                            sl_px         = float(bull_ob_bot) - buf
+                            entry_at_open = False
+                        else:
+                            if entry_setup == "FLIP50":
+                                flip_up_used = True
+                            sl_px         = min(float(lows[i - 1]), float(lows[i - 2])) - buf
+                            entry_at_open = False
+                        if sl_px >= entry_px or (entry_px - sl_px) > (atr_ref * sl_max_atr):
+                            sl_px = entry_px - (atr_ref * sl_rst_atr)
+                        # Roll Model Noise Floor: never set SL tighter than 1.25x natural bounce spread
+                        if use_tight_sl and roll_ref > 0:
+                            min_sl_dist = roll_ref * MICRO_ROLL_FLOOR_MUL
+                            if (entry_px - sl_px) < min_sl_dist:
+                                sl_px = entry_px - min_sl_dist
+                        tp_px         = entry_px * (1.0 + tgt_pct / 100.0)
+                        tp_reached    = False
+                        is_trailing   = False
+                        peak_px       = entry_px
+                        entry_dt      = dt
+                        entry_iv      = float(ivs[i - 1])
+                        entry_bar_idx = i
+                        daily_trades += 1
+
+                    elif ret_pe or ob_pe or flp_pe:
+                        is_ob = (not ret_pe) and ob_pe
+                        trade_state   = -1
+                        entry_side    = "PE"
+                        entry_setup   = "RETEST" if ret_pe else ("SMC OB" if is_ob else "FLIP50")
+                        entry_px      = float(closes[i]) if is_ob else float(opens[i])
+                        atr_ref       = float(atrs[i]) if is_ob else float(atrs[i - 1])
+                        roll_ref      = float(rolls[i]) if is_ob else float(rolls[i - 1])
+                        buf           = atr_ref * sl_mult
+                        if is_ob:
+                            bear_ob_used  = True
+                            sl_px         = float(bear_ob_top) + buf
+                            entry_at_open = False
+                        else:
+                            if entry_setup == "FLIP50":
+                                flip_dn_used = True
+                            sl_px         = max(float(highs[i - 1]), float(highs[i - 2])) + buf
+                            entry_at_open = False
+                        if sl_px <= entry_px or (sl_px - entry_px) > (atr_ref * sl_max_atr):
+                            sl_px = entry_px + (atr_ref * sl_rst_atr)
+                        if use_tight_sl and roll_ref > 0:
+                            min_sl_dist = roll_ref * MICRO_ROLL_FLOOR_MUL
+                            if (sl_px - entry_px) < min_sl_dist:
+                                sl_px = entry_px + min_sl_dist
+                        tp_px         = entry_px * (1.0 - tgt_pct / 100.0)
+                        tp_reached    = False
+                        is_trailing   = False
+                        peak_px       = entry_px
+                        entry_dt      = dt
+                        entry_iv      = float(ivs[i - 1])
+                        entry_bar_idx = i
+                        daily_trades += 1
 
         # ------------------------------------------
-        # B. CHECK EXITS (MATCHING MYSCRIPT SECTION 12: exitWindow)
+        # B. CHECK EXITS
         # ------------------------------------------
         exit_window = (i > entry_bar_idx) or entry_at_open
         if trade_state == 1 and exit_window:
@@ -926,6 +964,7 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                 rec_leg  = opt_legs[rec_strike]
                 if target_date is None or d == target_date:
                     completed_trades.append({
+                        "Variant": micro_mode,
                         "Date": str(d),
                         "Symbol": sym,
                         "Tier": tier_name,
@@ -997,6 +1036,7 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
                 rec_leg  = opt_legs[rec_strike]
                 if target_date is None or d == target_date:
                     completed_trades.append({
+                        "Variant": micro_mode,
                         "Date": str(d),
                         "Symbol": sym,
                         "Tier": tier_name,
@@ -1042,12 +1082,6 @@ def run_symbol_simulation(sym: str, df_raw: pd.DataFrame, inst_info: dict, targe
 
 
 def apply_strict_daily_cap(trades: list, mode: str = DAILY_CAP_MODE) -> list:
-    """
-    Enforces strict daily investment / entry limits (no same-day recycling of closed capital):
-      - 1L_DAILY_CAP : Cumulative Capital_Used <= Rs 1,00,000 per day
-      - MAX_5_DAILY  : Max 5 entries total per day
-      - MAX_10_DAILY : Max 10 entries total per day
-    """
     if not trades:
         return []
     df_t = pd.DataFrame(trades)
@@ -1077,10 +1111,78 @@ def apply_strict_daily_cap(trades: list, mode: str = DAILY_CAP_MODE) -> list:
     return kept
 
 
+def build_variant_comparison_csv(variant_trades_map: dict, tag_lbl: str, today_str: str) -> pd.DataFrame:
+    """Builds and saves the side-by-side CSV comparison across BASELINE, MICRO_FILTER_ONLY, and MICRO_TIGHT_SL."""
+    rows = []
+    for v_name, t_list in variant_trades_map.items():
+        if not t_list:
+            rows.append({
+                "Variant": v_name,
+                "Daily_Cap_Mode": DAILY_CAP_MODE,
+                "Total_Trades": 0,
+                "Winning_Trades": 0,
+                "Win_Rate_%": 0.0,
+                "Initial_SL_Hits": 0,
+                "SL_Hit_Rate_%": 0.0,
+                "Avg_Loss_on_SL_Rs": 0.0,
+                "Avg_Win_Rs": 0.0,
+                "Profit_Factor": 0.0,
+                "Gross_PnL_Rs": 0.0,
+                "Total_Charges_Rs": 0.0,
+                "Net_PnL_Rs": 0.0,
+                "ITM_Net_PnL_Rs": 0.0,
+                "OTM_Net_PnL_Rs": 0.0,
+                "Max_Drawdown_Rs": 0.0,
+            })
+            continue
+
+        df_v = pd.DataFrame(t_list).sort_values(["Date", "Entry_Time"]).reset_index(drop=True)
+        tot = len(df_v)
+        wins = df_v[df_v["Net_PnL_Rs"] > 0]
+        losses = df_v[df_v["Net_PnL_Rs"] <= 0]
+        sl_only = df_v[df_v["Exit_Reason"] == "STOP LOSS"]
+
+        gross_win = wins["Net_PnL_Rs"].sum() if not wins.empty else 0.0
+        gross_loss = abs(losses["Net_PnL_Rs"].sum()) if not losses.empty else 0.0
+        pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else 999.0
+
+        cum_eq = df_v["Net_PnL_Rs"].cumsum()
+        max_dd = round((cum_eq.cummax() - cum_eq).max(), 2)
+
+        rows.append({
+            "Variant": v_name,
+            "Daily_Cap_Mode": DAILY_CAP_MODE,
+            "Total_Trades": tot,
+            "Winning_Trades": len(wins),
+            "Win_Rate_%": round((len(wins) / tot) * 100.0, 2),
+            "Initial_SL_Hits": len(sl_only),
+            "SL_Hit_Rate_%": round((len(sl_only) / tot) * 100.0, 2),
+            "Avg_Loss_on_SL_Rs": round(sl_only["Net_PnL_Rs"].mean(), 2) if not sl_only.empty else 0.0,
+            "Avg_Win_Rs": round(wins["Net_PnL_Rs"].mean(), 2) if not wins.empty else 0.0,
+            "Profit_Factor": pf,
+            "Gross_PnL_Rs": round(df_v["Gross_PnL_Rs"].sum(), 2),
+            "Total_Charges_Rs": round(df_v["Total_Cost_Rs"].sum(), 2),
+            "Net_PnL_Rs": round(df_v["Net_PnL_Rs"].sum(), 2),
+            "ITM_Net_PnL_Rs": round(df_v["ITM_Net_PnL_Rs"].sum(), 2),
+            "OTM_Net_PnL_Rs": round(df_v["OTM_Net_PnL_Rs"].sum(), 2),
+            "Max_Drawdown_Rs": max_dd,
+        })
+
+        # Also save individual trade-level CSV for each variant
+        df_v.to_csv(REPORTS_DIR / f"Trades_{v_name}_{tag_lbl}_{today_str}.csv", index=False)
+
+    comp_df = pd.DataFrame(rows)
+    comp_csv = REPORTS_DIR / f"Microstructure_SL_Comparison_{tag_lbl}_{today_str}.csv"
+    comp_df.to_csv(comp_csv, index=False)
+    print(f"[CSV] Saved side-by-side comparison: {comp_csv}")
+    print(comp_df.to_string(index=False))
+    return comp_df
+
+
 # ==========================================
 # 6. STYLED EXCEL REPORT GENERATOR
 # ==========================================
-def generate_styled_excel(trades_list: list, filepath: Path, report_title: str):
+def generate_styled_excel(trades_list: list, filepath: Path, report_title: str, comp_df: pd.DataFrame = None):
     wb = Workbook()
     hdr_fill   = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
     sub_fill   = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
@@ -1224,7 +1326,6 @@ def generate_styled_excel(trades_list: list, filepath: Path, report_title: str):
             if isinstance(cell.value, float):
                 cell.number_format = "#,##0.00"
 
-    # --- TAB 4: MONTHLY BREAKDOWN ---
     ws4 = wb.create_sheet("4_Monthly_Breakdown")
     ws4.views.sheetView[0].showGridLines = True
     df["Month"] = df["Date"].astype(str).str.slice(0, 7)
@@ -1259,7 +1360,29 @@ def generate_styled_excel(trades_list: list, filepath: Path, report_title: str):
             if isinstance(cell.value, float):
                 cell.number_format = "#,##0.00"
 
-    for ws in [ws1, ws2, ws3, ws4]:
+    sheets_to_format = [ws1, ws2, ws3, ws4]
+
+    # --- TAB 5: MICROSTRUCTURE SL COMPARISON ---
+    if comp_df is not None and not comp_df.empty:
+        ws5 = wb.create_sheet("5_Microstructure_Comparison")
+        ws5.views.sheetView[0].showGridLines = True
+        cols_s5 = list(comp_df.columns)
+        ws5.append(cols_s5)
+        for c_i in range(1, len(cols_s5) + 1):
+            c = ws5.cell(row=1, column=c_i)
+            c.fill = hdr_fill
+            c.font = hdr_font
+        for r_idx, row_vals in enumerate(comp_df.itertuples(index=False), start=2):
+            ws5.append(list(row_vals))
+            for c_i in range(1, len(cols_s5) + 1):
+                cell = ws5.cell(row=r_idx, column=c_i)
+                cell.font = bold_font if r_idx == 2 else reg_font
+                cell.border = cell_border
+                if isinstance(cell.value, float):
+                    cell.number_format = "#,##0.00"
+        sheets_to_format.append(ws5)
+
+    for ws in sheets_to_format:
         ws.freeze_panes = "A2" if ws != ws1 else "A5"
         for col in ws.columns:
             max_len = 0
@@ -1305,10 +1428,9 @@ def save_paper_state(state: dict):
 
 
 # ==========================================
-# 8. MAIN ENTRYPOINT (DHANHQ LIVE / 60-DAY BACKTEST / TEST)
+# 8. MAIN ENTRYPOINT (DHANHQ LIVE / 1Y & 60D BACKTEST / TEST)
 # ==========================================
 def build_nifty_regime_df(inst_map: dict, days_back: int) -> pd.DataFrame:
-    """Fetches NIFTY 50 5m candles to determine broad market regime (above/below VWAP & Supertrend)."""
     if not USE_NIFTY_REGIME or "NIFTY" not in inst_map:
         return pd.DataFrame()
     df_n = fetch_dhan_intraday_5m(inst_map["NIFTY"], days_back=days_back)
@@ -1339,7 +1461,7 @@ def main():
             f"📡 <b>DhanHQ 5m Feed:</b> {'✅ Connected (' + str(len(sample_df)) + ' bars)' if not sample_df.empty else '❌ Token Expired'}",
             f"⛓ <b>Live Option Chain:</b> {'✅ Connected (ATM Strike: ' + str(oc_sample.get('ATM', {}).get('strike')) + ' @ ₹' + str(oc_sample.get('ATM', {}).get('ltp')) + ')' if oc_sample else '⚠️ Market Closed / Unavailable'}",
             f"📋 <b>Watchlist:</b> {len(inst_map)}/{len(WATCHLIST)} Official NSE Symbols Mapped",
-            f"💰 <b>Capital Cap:</b> Strict Daily Mode ({DAILY_CAP_MODE}) @ ₹{CAPITAL_PER_TRADE:,.0f} (Exact Lot Size + NSE Brokerage & Taxes)",
+            f"💰 <b>Capital Cap:</b> Strict Daily Mode ({DAILY_CAP_MODE}) @ ₹{CAPITAL_PER_TRADE:,.0f}",
         ]))
         return
 
@@ -1347,52 +1469,69 @@ def main():
         days_req = 365 if RUN_MODE == "backtest1y" else 60
         tag_lbl  = "1Y" if RUN_MODE == "backtest1y" else "60D"
         nifty_reg = build_nifty_regime_df(inst_map, days_req)
-        raw_all_trades = []
+
+        variants = ["BASELINE", "MICRO_FILTER_ONLY", "MICRO_TIGHT_SL"]
+        raw_by_variant = {v: [] for v in variants}
 
         def _bt_worker(item):
             s_name, s_info = item
             time.sleep(0.25)
             df_s = fetch_dhan_intraday_5m(s_info, days_back=days_req)
             if df_s.empty:
-                return []
-            return run_symbol_simulation(s_name, df_s, s_info, target_date=None, nifty_regime_df=nifty_reg)
+                return {v: [] for v in variants}
+            prep_df = prepare_symbol_df(df_s)
+            if len(prep_df) < 40:
+                return {v: [] for v in variants}
+            if nifty_reg is not None and not nifty_reg.empty and s_name != "NIFTY":
+                prep_df = pd.merge_asof(prep_df, nifty_reg[["datetime", "nifty_bull", "nifty_bear"]], on="datetime", direction="backward")
+            else:
+                prep_df["nifty_bull"] = True
+                prep_df["nifty_bear"] = True
+
+            res = {}
+            for v in variants:
+                res[v] = run_symbol_simulation(
+                    s_name, df_s, s_info, target_date=None, nifty_regime_df=nifty_reg, prepared_df=prep_df, micro_mode=v
+                )
+            return res
 
         done_cnt = 0
         with ThreadPoolExecutor(max_workers=3) as pool:
             futures = [pool.submit(_bt_worker, kv) for kv in inst_map.items()]
             for fut in as_completed(futures):
                 done_cnt += 1
-                raw_all_trades.extend(fut.result())
+                sym_res = fut.result()
+                for v in variants:
+                    raw_by_variant[v].extend(sym_res[v])
                 if done_cnt % 25 == 0 or done_cnt == len(inst_map):
-                    print(f"[PROGRESS {tag_lbl}] Simulated {done_cnt}/{len(inst_map)} symbols (Raw trades: {len(raw_all_trades)})...")
+                    print(f"[PROGRESS {tag_lbl}] Simulated {done_cnt}/{len(inst_map)} symbols (Baseline raw: {len(raw_by_variant['BASELINE'])})...")
 
-        # Print comparison across all 3 daily cap conditions in logs & Telegram
-        cap_summaries = []
-        for m_cap in ["1L_DAILY_CAP", "MAX_5_DAILY", "MAX_10_DAILY"]:
-            sub_t = apply_strict_daily_cap(raw_all_trades, m_cap)
-            if sub_t:
-                df_m = pd.DataFrame(sub_t)
-                cap_summaries.append(
-                    f"• <b>{m_cap}:</b> {len(df_m)} trades | Win {(df_m['Net_PnL_Rs']>0).mean()*100:.1f}% | Net ₹{df_m['Net_PnL_Rs'].sum():,.0f}"
-                )
+        capped_by_variant = {v: apply_strict_daily_cap(raw_by_variant[v], DAILY_CAP_MODE) for v in variants}
+        comp_df = build_variant_comparison_csv(capped_by_variant, tag_lbl, today_str)
 
-        all_trades = apply_strict_daily_cap(raw_all_trades, DAILY_CAP_MODE)
+        # Pick best performing variant by Net P&L for the primary Excel tabs, while keeping Tab 5 as full comparison
+        best_v = comp_df.sort_values("Net_PnL_Rs", ascending=False).iloc[0]["Variant"] if not comp_df.empty else "BASELINE"
+        all_trades = capped_by_variant.get(best_v, capped_by_variant["BASELINE"])
         out_xlsx = REPORTS_DIR / f"Dhan_Backtest_{tag_lbl}_Options_PnL_{today_str}.xlsx"
-        generate_styled_excel(all_trades, out_xlsx, f"DhanHQ Official {tag_lbl} Options Backtest ({DAILY_CAP_MODE}) — {today_str}")
-        if all_trades:
-            df_t = pd.DataFrame(all_trades)
-            net_rs = df_t["Net_PnL_Rs"].sum()
-            win_rt = (df_t["Net_PnL_Rs"] > 0).mean() * 100
-            send_telegram("\n".join([
-                f"📊 <b>DhanHQ Official {tag_lbl} Options Backtest Complete (All {len(inst_map)} Symbols)</b>",
-                f"📈 <b>Selected ({DAILY_CAP_MODE}):</b> {len(df_t)} trades | <b>Win Rate:</b> {win_rt:.1f}% | <b>Net P&L:</b> ₹{net_rs:,.2f}",
-                "<b>All 3 Conditions Summary:</b>",
-                *cap_summaries,
-                f"📁 <b>Excel Saved:</b> <code>{out_xlsx}</code>",
-            ]))
+        generate_styled_excel(
+            all_trades,
+            out_xlsx,
+            f"DhanHQ {tag_lbl} Options Backtest — Best: {best_v} ({DAILY_CAP_MODE}) — {today_str}",
+            comp_df=comp_df,
+        )
+
+        tg_lines = [
+            f"📊 <b>DhanHQ {tag_lbl} Microstructure SL A/B/C Comparison ({DAILY_CAP_MODE})</b>",
+        ]
+        for _, r in comp_df.iterrows():
+            tg_lines.append(
+                f"• <b>{r['Variant']}:</b> {int(r['Total_Trades'])} trades | Win {r['Win_Rate_%']:.1f}% | SL Hit {r['SL_Hit_Rate_%']:.1f}% (Avg SL ₹{r['Avg_Loss_on_SL_Rs']:,.0f}) | Net <b>₹{r['Net_PnL_Rs']:,.0f}</b>"
+            )
+        tg_lines.append(f"📁 <b>CSV Saved:</b> <code>reports/Microstructure_SL_Comparison_{tag_lbl}_{today_str}.csv</code>")
+        send_telegram("\n".join(tg_lines))
         return
 
-    # LIVE PAPER TRADING MODE (Runs every 5 mins Mon-Fri on official DhanHQ 5m candles)
+    # LIVE PAPER TRADING MODE (Uses MICRO_TIGHT_SL once validated, or change micro_mode="BASELINE")
     if now_ist.weekday() >= 5:
         print("Weekend detected. Skipping live paper scan.")
         return
@@ -1404,11 +1543,12 @@ def main():
     live_oc_cache = {}
 
     for sym, info in inst_map.items():
-        # Fetch last 5 days so CPR + 15m HTF + 100-bar SMC context match TradingCharts 1:1
         df_s = fetch_dhan_intraday_5m(info, days_back=5)
         if df_s.empty:
             continue
-        t_list = run_symbol_simulation(sym, df_s, info, target_date=today_date, live_oc_cache=live_oc_cache, nifty_regime_df=nifty_reg_live)
+        t_list = run_symbol_simulation(
+            sym, df_s, info, target_date=today_date, live_oc_cache=live_oc_cache, nifty_regime_df=nifty_reg_live, micro_mode="MICRO_TIGHT_SL"
+        )
         todays_trades.extend(t_list)
         time.sleep(0.22)
 
@@ -1420,7 +1560,7 @@ def main():
             state["sent_keys"].append(key)
             icon = "🟢" if tr["Net_PnL_Rs"] > 0 else "🔴"
             send_telegram("\n".join([
-                f"{icon} <b>DHAN PAPER TRADE CLOSED — {tr['Symbol']} {tr['Side']}</b> [{tr['Setup']}]",
+                f"{icon} <b>DHAN PAPER TRADE CLOSED — {tr['Symbol']} {tr['Side']}</b> [{tr['Setup']} | {tr['Variant']}]",
                 f"🎯 <b>Strike:</b> {tr['Rec_Strike']} {tr['Strike_Price']} | <b>Qty:</b> {tr['Qty']} (Lot: {tr['Lot_Size']})",
                 f"⏱ <b>Time:</b> {tr['Entry_Time']} → {tr['Exit_Time']} ({tr['Exit_Reason']})",
                 f"💵 <b>Option:</b> ₹{tr['Opt_Entry']} → ₹{tr['Opt_Exit']} | <b>Charges:</b> ₹{tr['Total_Cost_Rs']}",
