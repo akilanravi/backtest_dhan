@@ -1473,27 +1473,35 @@ def main():
         variants = ["BASELINE", "MICRO_FILTER_ONLY", "MICRO_TIGHT_SL"]
         raw_by_variant = {v: [] for v in variants}
 
-        def _bt_worker(item):
+       def _bt_worker(item):
             s_name, s_info = item
             time.sleep(0.25)
-            df_s = fetch_dhan_intraday_5m(s_info, days_back=days_req)
-            if df_s.empty:
-                return {v: [] for v in variants}
-            prep_df = prepare_symbol_df(df_s)
-            if len(prep_df) < 40:
-                return {v: [] for v in variants}
-            if nifty_reg is not None and not nifty_reg.empty and s_name != "NIFTY":
-                prep_df = pd.merge_asof(prep_df, nifty_reg[["datetime", "nifty_bull", "nifty_bear"]], on="datetime", direction="backward")
-            else:
-                prep_df["nifty_bull"] = True
-                prep_df["nifty_bear"] = True
+            try:
+                df_s = fetch_dhan_intraday_5m(s_info, days_back=days_req)
+                if df_s.empty:
+                    if s_name in ("NIFTY", "RELIANCE"):
+                        print(f"[DEBUG] {s_name}: 0 bars fetched from DhanHQ")
+                    return {v: [] for v in variants}
+                prep_df = prepare_symbol_df(df_s)
+                if s_name == "NIFTY":
+                    print(f"[DEBUG] NIFTY fetched {len(df_s)} bars, prepared {len(prep_df)} rows")
+                if len(prep_df) < 40:
+                    return {v: [] for v in variants}
+                if nifty_reg is not None and not nifty_reg.empty and s_name != "NIFTY":
+                    prep_df = pd.merge_asof(prep_df, nifty_reg[["datetime", "nifty_bull", "nifty_bear"]], on="datetime", direction="backward")
+                else:
+                    prep_df["nifty_bull"] = True
+                    prep_df["nifty_bear"] = True
 
-            res = {}
-            for v in variants:
-                res[v] = run_symbol_simulation(
-                    s_name, df_s, s_info, target_date=None, nifty_regime_df=nifty_reg, prepared_df=prep_df, micro_mode=v
-                )
-            return res
+                res = {}
+                for v in variants:
+                    res[v] = run_symbol_simulation(
+                        s_name, df_s, s_info, target_date=None, nifty_regime_df=nifty_reg, prepared_df=prep_df, micro_mode=v
+                    )
+                return res
+            except Exception as e:
+                print(f"[WORKER ERROR] {s_name}: {type(e).__name__}: {e}")
+                return {v: [] for v in variants}
 
         done_cnt = 0
         with ThreadPoolExecutor(max_workers=3) as pool:
