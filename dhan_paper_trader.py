@@ -1167,4 +1167,4 @@ def build_variant_comparison_csv(variant_trades_map: dict, tag_lbl: str, today_s
     print(comp_df.to_string(index=False))
     return comp_df
    if __name__ == "__main__":
-       main()
+    main()
