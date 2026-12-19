@@ -9,12 +9,16 @@ import dhan_data as dd
 BASE = {"exchangeSegment": "NSE_FNO", "interval": "1", "securityId": 13, "instrument": "OPTIDX", "expiryFlag": "WEEK",
         "expiryCode": 1, "strike": "ATM", "drvOptionType": "CALL",
         "requiredData": ["open", "high", "low", "close", "volume", "strike", "spot"], "fromDate": "2026-11-09", "toDate": "2026-11-20"}
-CASES = {"base": {}, "code 0": {"expiryCode": 0}, "code 2": {"expiryCode": 2}, "month": {"expiryFlag": "MONTH"},
-         "with iv,oi": {"requiredData": ["open", "high", "low", "close", "iv", "volume", "strike", "oi", "spot"]},
-         "oi no iv": {"requiredData": dd.COLS}, "interval int": {"interval": 1}, "5 min": {"interval": "5"},
-         "id text": {"securityId": "13"}, "segment IDX_I": {"exchangeSegment": "IDX_I"},
-         "Aug 2025": {"fromDate": "2025-08-01", "toDate": "2025-08-28"}, "Mar 2022": {"fromDate": "2022-03-01", "toDate": "2022-03-28"},
-         "ATM+10": {"strike": "ATM+10"}, "ATM-10 put": {"strike": "ATM-10", "drvOptionType": "PUT"}}
+def day(a, b=None, **k):
+    return {"fromDate": a, "toDate": b or a, **k}
+
+
+CASES = {"same day": day("2026-11-10"), "next day": day("2026-11-10", "2026-11-11"),
+         "all fields": day("2026-11-10", requiredData=["open", "high", "low", "close", "iv", "volume", "strike", "oi", "spot"]),
+         "text ids": day("2026-11-10", securityId="13", expiryCode="1"), "expiry-day put": day("2026-11-10", drvOptionType="PUT"),
+         "ATM-10": day("2026-11-10", strike="ATM-10"), "ATM+10": day("2026-11-10", strike="ATM+10"),
+         "latest": day("2026-12-18"), "holiday": day("2026-11-08"), "2025": day("2025-08-05"), "2024": day("2024-06-04"),
+         "2023": day("2023-08-03"), "Jan 2022": day("2022-01-06"), "Dec 2021": day("2021-12-23")}
 
 
 def shape(x):
