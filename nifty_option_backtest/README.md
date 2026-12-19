@@ -34,7 +34,7 @@ Where the Excel leaves room, this is what the code does:
 - Hundreds of combinations are tested, so some will look good by luck. On made-up random prices, up to 17 of 216 looked profitable in both periods, which is why the `t_stat` rule exists. Paper trade a PASS before using money.
 
 ## Known limits
-- Dhan answers one day per request, so five years needs tens of thousands of requests (about 3 hours the first time). Later runs reuse the saved months.
+- Dhan answers at most two dates per request, so five years needs over 20,000 requests (about 2 hours the first time). Later runs reuse the saved months.
 - Dhan gives ATM +/-10 strikes. Far out-of-the-money strikes are fetched only on days they could match the target premium. If a held strike moves outside, the trade closes at the last price seen and is marked `DATA GAP`.
 - Lot sizes, STT and exchange charges change by date (tables at the top of `engine.py`). They are close estimates, not a contract note.
 - If the stop and target are both touched in one minute, the stop is counted.

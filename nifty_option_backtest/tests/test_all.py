@@ -172,7 +172,7 @@ def test_download(monkeypatch, tmp_path):
         calls.append(b)
         lo, hi = pd.Timestamp(b["fromDate"][:10]), pd.Timestamp(b["toDate"][:10])
         if path == "rollingoption":
-            assert lo == hi, "Dhan answers one day per request"
+            assert (hi - lo).days <= 1, "Dhan refuses longer ranges"
             hi += pd.Timedelta(days=1)
         if path == "intraday":
             x = spot[(spot.ts >= lo) & (spot.ts < hi)]
@@ -216,3 +216,8 @@ def test_far_strikes_only_when_needed():
     spot = pd.DataFrame({"ts": [ts], "close": [25000.]})
     near = pd.DataFrame({"ts": [ts] * 4, "side": ["CE", "CE", "PE", "PE"], "close": [400., 190., 300., 60.]})
     assert dd.too_high(near, spot) == ["CE"]
+
+
+def test_pairs():
+    d = list(pd.bdate_range("2026-01-05", periods=6))
+    assert dd.pairs(d) == [(d[0], d[1]), (d[2], d[3]), (d[4], d[4]), (d[5], d[5])]

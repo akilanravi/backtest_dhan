@@ -79,18 +79,29 @@ def spot_window(a, b):
     return to_frame(post("intraday", body), COLS[:5])
 
 
-def option_day(day, side, step, code=1):
-    """One day, one strike step. Dhan answers only one day per request. step: minus = in the money."""
+def option_day(day, side, step, last=None, code=1):
+    """One strike step for one day, or for two dates in a row (the longest range Dhan accepts). Minus = in the money."""
+    last = last or day
     n = step if side == "CE" else -step
     body = {"exchangeSegment": "NSE_FNO", "interval": "1", "securityId": 13, "instrument": "OPTIDX",
             "expiryFlag": "WEEK", "expiryCode": code, "strike": f"ATM{n:+d}" if n else "ATM",
             "drvOptionType": "CALL" if side == "CE" else "PUT", "requiredData": COLS,
-            "fromDate": f"{day:%Y-%m-%d}", "toDate": f"{day:%Y-%m-%d}"}
+            "fromDate": f"{day:%Y-%m-%d}", "toDate": f"{last:%Y-%m-%d}"}
     raw = post("rollingoption", body)
     f = to_frame((raw.get("data") or {}).get(side.lower()), COLS)
-    f = f[f.ts.dt.normalize() == day] if len(f) else f
+    f = f[(f.ts >= day) & (f.ts < last + pd.Timedelta(days=1))] if len(f) else f
     f["side"] = side
     return f
+
+
+def pairs(days):
+    """[Mon, Tue, Wed, Thu, Fri] -> [(Mon, Tue), (Wed, Thu), (Fri, Fri)]"""
+    out, i = [], 0
+    while i < len(days):
+        two = i + 1 < len(days) and days[i + 1] - days[i] == pd.Timedelta(days=1)
+        out.append((days[i], days[i + two]))
+        i += 1 + two
+    return out
 
 
 def months(start, end):
@@ -177,9 +188,11 @@ def download(start, end, workers=8, minutes=285):
             parts = [f for f in pool.map(one, jobs) if len(f)]
             return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["ts", *COLS, "side"])
         with ThreadPoolExecutor(workers) as pool:
-            jobs = [(d, s, k) for d in days for s in ("CE", "PE") for k in NEAR]
+            jobs = [(d, s, k, e) for d, e in pairs(days) for s in ("CE", "PE") for k in NEAR]
             opt = fetch(jobs)
-            more = [(d, s, k) for d in days for s in too_high(opt[opt.ts.dt.normalize() == d], spot) for k in FAR] if len(opt) else []
+            by_day = {d: g for d, g in opt.groupby(opt.ts.dt.normalize())} if len(opt) else {}
+            need = {s: [d for d, g in by_day.items() if s in too_high(g, spot)] for s in ("CE", "PE")}
+            more = [(d, s, k, e) for s, v in need.items() for d, e in pairs(v) for k in FAR]
             if more:
                 opt = pd.concat([opt, fetch(more)], ignore_index=True)
         if len(bad) > .02 * len(jobs + more) or opt.empty:
