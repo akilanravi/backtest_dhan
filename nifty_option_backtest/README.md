@@ -25,7 +25,7 @@ Where the Excel leaves room, this is what the code does:
 - **EMA9 retest:** previous close on the trend side, wick touches EMA 9, close back on the trend side.
 - **Trail:** follows the best price by the SL distance.
 
-**CPR + SMC (`smc.py`)**, three entries tested side by side: `C01` plain CPR breakout, `C02` CPR + SMC (sweep, strong break, gap, retest), `C03` the same without the sweep. They use the 8 normal exits plus `CHART SL + R1/S1`: stop beyond the gap (or CPR for C01), target the next pivot, stop to entry at 1:1, reward at least 1.5 times the risk. `CPR_SMC_NIFTY.pine` is the same C02 rule for the NIFTY 5-minute TradingView chart.
+**CPR + SMC (`smc.py`)**, four entries tested side by side: `C01` plain CPR breakout, `C02` CPR + SMC (sweep, strong break, gap, retest), `C03` the same without the sweep, `C04` an easy version (trend plus a retest of the CPR edge, no sweep or gap). They use the 8 normal exits plus `CHART SL + R1/S1`: stop beyond the gap (or CPR for C01), target the next pivot, stop to entry at 1:1, reward at least 1.5 times the risk. `CPR_SMC_NIFTY.pine` has C02, C03 and C04 as a mode setting for the NIFTY 5-minute TradingView chart.
 
 CPR and pivots use Dhan's official daily high, low and close.
 

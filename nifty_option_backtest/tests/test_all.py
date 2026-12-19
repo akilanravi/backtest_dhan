@@ -150,13 +150,13 @@ def test_parabolic_sar_side():
 def test_smc_levels(result):
     cfg, _, _, f, t, _ = result
     sig = signals(f)
-    for sid in ("C01", "C03"):
+    for sid in ("C01", "C03", "C04"):
         ce, pe, stop, goal = sig[sid]
         assert ce.sum() and pe.sum()
         c = f.close.to_numpy()
         assert (stop[ce] < c[ce]).all() and (goal[ce] - c[ce] >= 1.5 * (c[ce] - stop[ce]) - 1e-9).all()
         assert (stop[pe] > c[pe]).all() and (c[pe] - goal[pe] >= 1.5 * (stop[pe] - c[pe]) - 1e-9).all()
-    assert set(t[t.exit.str.startswith("CHART")].id) <= {"C01", "C02", "C03"}
+    assert set(t[t.exit.str.startswith("CHART")].id) <= {"C01", "C02", "C03", "C04"}
 
 
 def test_smc_textbook_call():

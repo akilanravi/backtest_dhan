@@ -4,7 +4,9 @@
 // PE is the exact mirror. Research tool: it does not know option premiums and places no real orders.
 strategy("CPR + SMC NIFTY entry, SL, target", overlay = true, initial_capital = 100000, default_qty_type = strategy.fixed, default_qty_value = 1, max_boxes_count = 200, max_lines_count = 300, max_labels_count = 300)
 
-needSweep = input.bool(true, "Need a liquidity sweep (C02). Off = C03")
+mode      = input.string("Easy", "Mode", options = ["Easy", "Balanced", "Strict"], tooltip = "Easy (C04): trend + retest of the CPR edge. Balanced (C03): strong break + gap retest. Strict (C02): Balanced plus a sweep first.")
+bool needSweep = mode == "Strict"
+bool easyMode = mode == "Easy"
 life      = input.int(12, "Sweep and gap stay valid (candles)", minval = 1)
 bodyPart  = input.float(0.6, "Break candle body, part of its range", minval = 0.1, maxval = 1.0, step = 0.05)
 bufferAtr = input.float(0.1, "Stop beyond the gap (ATR)", minval = 0.0, step = 0.05)
@@ -13,6 +15,7 @@ minRR     = input.float(1.5, "Smallest reward : risk", minval = 0.5, step = 0.1)
 useBE     = input.bool(true, "Move stop to entry at 1:1")
 maxLosses = input.int(2, "Stop for the day after losses in a row", minval = 1)
 divisor   = input.float(100, "Option premium = NIFTY / this", minval = 1)
+showWhy   = input.bool(true, "Show what it is waiting for")
 showLevels = input.bool(true, "Show CPR and pivots")
 string TZ = "Asia/Kolkata"
 
@@ -51,6 +54,10 @@ if isSwL
     swL := low[2]
 if isSwH
     swH := high[2]
+
+// Structure: the side on which price last closed beyond a swing point
+var int trend = 0
+trend := close > swH ? 1 : close < swL ? -1 : trend
 
 // Step 1: sweeps
 var int swpL = -999
@@ -92,7 +99,8 @@ if gapUp
     botL := high[2]
     lowL := low
     bornL := bar_index
-    box.new(bar_index - 2, topL, bar_index + life, botL, border_color = color.new(color.teal, 40), bgcolor = color.new(color.teal, 85))
+    if not easyMode
+        box.new(bar_index - 2, topL, bar_index + life, botL, border_color = color.new(color.teal, 40), bgcolor = color.new(color.teal, 85))
 else if onL
     if bar_index - bornL > life or close < botL
         onL := false
@@ -125,7 +133,8 @@ if gapDn
     botS := high
     highS := high
     bornS := bar_index
-    box.new(bar_index - 2, topS, bar_index + life, botS, border_color = color.new(color.red, 40), bgcolor = color.new(color.red, 85))
+    if not easyMode
+        box.new(bar_index - 2, topS, bar_index + life, botS, border_color = color.new(color.red, 40), bgcolor = color.new(color.red, 85))
 else if onS
     if bar_index - bornS > life or close > topS
         onS := false
@@ -139,6 +148,29 @@ else if onS
                 slS := math.max(math.max(topS, highS) + bufferAtr * atr, close + minStop * atr)
                 tgS := S1 < close ? S1 : S2 < close ? S2 : S3 < close ? S3 : na
                 sigS := not na(tgS) and close - tgS >= minRR * (slS - close)
+
+// Easy mode replaces steps 1 to 4
+var int lastL = -999
+var int lastS = -999
+bool skipRR = false
+if easyMode
+    sigL := false
+    sigS := false
+    float rng = high - low
+    if dayBar >= 2 and trend == 1 and bar_index - lastL > 3 and close > TC and low <= TC + 0.25 * atr and close - open >= 0.5 * rng and close > open
+        lastL := bar_index
+        slL := math.min(math.min(low, math.min(low[1], low[2])) - bufferAtr * atr, close - minStop * atr)
+        float needL = minRR * (close - slL)
+        tgL := R1 - close >= needL ? R1 : R2 - close >= needL ? R2 : R3 - close >= needL ? R3 : na
+        sigL := not na(tgL)
+        skipRR := not sigL
+    if dayBar >= 2 and trend == -1 and bar_index - lastS > 3 and close < BC and high >= BC - 0.25 * atr and open - close >= 0.5 * rng and close < open
+        lastS := bar_index
+        slS := math.max(math.max(high, math.max(high[1], high[2])) + bufferAtr * atr, close + minStop * atr)
+        float needS = minRR * (slS - close)
+        tgS := close - S1 >= needS ? S1 : close - S2 >= needS ? S2 : close - S3 >= needS ? S3 : na
+        sigS := not na(tgS)
+        skipRR := not sigS
 
 // Time and daily limits (a candle's close is the moment of entry)
 int hm = hour(time_close, TZ) * 100 + minute(time_close, TZ)
@@ -198,6 +230,29 @@ if buyPE
     label.new(bar_index, high, t, style = label.style_label_down, color = color.red, textcolor = color.white, size = size.small)
     alert("NIFTY " + t, alert.freq_once_per_bar_close)
 
+// What the script is waiting for
+if showWhy and barstate.islast
+    string side = close > TC ? "Above CPR: CE only" : close < BC ? "Below CPR: PE only" : "Inside CPR: no trade"
+    string wait = "Waiting for "
+    if lossRun >= maxLosses
+        wait := "Stopped: daily loss limit"
+    else if not entryTime
+        wait := "Outside 09:30 to 14:15"
+    else if strategy.position_size != 0
+        wait := "In a trade"
+    else if easyMode
+        wait += close > TC ? (trend == 1 ? "pullback to TC" : "close above last swing high") : close < BC ? (trend == -1 ? "pullback to BC" : "close below last swing low") : "close outside CPR"
+    else if onL or onS
+        wait += "retest of the gap"
+    else if needSweep and bar_index - math.max(swpL, swpH) > life
+        wait += "a sweep"
+    else
+        wait += "strong break that leaves a gap"
+    var table box1 = table.new(position.bottom_right, 1, 3, bgcolor = color.new(color.gray, 80), border_width = 1)
+    table.cell(box1, 0, 0, mode + " mode, trend " + (trend == 1 ? "up" : trend == -1 ? "down" : "none"), text_color = color.blue, text_halign = text.align_left)
+    table.cell(box1, 0, 1, side, text_color = color.blue, text_halign = text.align_left)
+    table.cell(box1, 0, 2, wait, text_color = color.blue, text_halign = text.align_left)
+
 // Lines
 bool inTrade = strategy.position_size != 0
 plot(inTrade ? sl : na, "Stop-loss", color.red, 2, plot.style_linebr)
@@ -209,5 +264,6 @@ fill(pTC, pBC, color.new(color.purple, 85), "CPR")
 plot(showLevels and not newDay ? P : na, "Pivot", color.new(color.purple, 30), 1, plot.style_linebr)
 plot(showLevels and not newDay ? R1 : na, "R1", color.new(color.green, 30), 1, plot.style_linebr)
 plot(showLevels and not newDay ? S1 : na, "S1", color.new(color.red, 30), 1, plot.style_linebr)
-plotshape(swpL == bar_index, "Sweep low", shape.triangleup, location.belowbar, color.orange, size = size.tiny)
-plotshape(swpH == bar_index, "Sweep high", shape.triangledown, location.abovebar, color.orange, size = size.tiny)
+plotshape(skipRR and entryTime, "Skipped: target too near", shape.xcross, location.abovebar, color.gray, size = size.tiny)
+plotshape(not easyMode and swpL == bar_index, "Sweep low", shape.triangleup, location.belowbar, color.orange, size = size.tiny)
+plotshape(not easyMode and swpH == bar_index, "Sweep high", shape.triangledown, location.abovebar, color.orange, size = size.tiny)

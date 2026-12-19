@@ -16,6 +16,9 @@ RULES = {
             "Sweep of swing/previous-day low; strong close above TC and swing high leaving a gap; retest; green close above gap",
             "Sweep of swing/previous-day high; strong close below BC and swing low leaving a gap; retest; red close below gap", None, None),
     "C03": ("CPR + SMC without sweep", "As C02 without the sweep", "As C02 without the sweep", None, None),
+    "C04": ("CPR retest with trend (easy)",
+            "Structure up; candle touches TC area, closes green above TC with body 50%+; stop under last 3 lows",
+            "Structure down; candle touches BC area, closes red below BC with body 50%+; stop over last 3 highs", None, None),
 }
 
 
@@ -83,10 +86,49 @@ def smc(f, s, need_sweep):
     return out
 
 
+def easy(f, s):
+    """No sweep and no gap needed. Structure = which side of the last confirmed swing price closed beyond last."""
+    o, h, l, c, tc, bc, _, *R = side_arrays(f, s)
+    bar, atr, out = f.bar.to_numpy(), f.atr.to_numpy(float), {}
+    lo = hi = np.nan
+    trend, last = 0, -999
+    for i in range(4, len(c)):
+        j = i - 2
+        if l[j] < l[j - 1] and l[j] < l[j - 2] and l[j] <= l[j + 1] and l[j] <= l[i]:
+            lo = l[j]
+        if h[j] > h[j - 1] and h[j] > h[j - 2] and h[j] >= h[j + 1] and h[j] >= h[i]:
+            hi = h[j]
+        trend = 1 if c[i] > hi else -1 if c[i] < lo else trend
+        if (bar[i] >= 2 and trend == 1 and i - last > 3 and c[i] > tc[i] and l[i] <= tc[i] + .25 * atr[i]
+                and c[i] - o[i] >= .5 * (h[i] - l[i]) and c[i] > o[i]):
+            last = i
+            stop = min(min(l[i - 2:i + 1]) - BUFFER * atr[i], c[i] - MIN_STOP * atr[i])
+            goal = next((r[i] for r in R if r[i] - c[i] >= MIN_RR * (c[i] - stop)), None)      # nearest pivot far enough
+            if goal is not None:
+                out[i] = (stop, goal)
+    return out
+
+
+def explain(f, day):
+    """Every strong candle of one day and the C02 rule that stopped it. For the log."""
+    x = f[f.day == day]
+    print(f"EXPLAIN {day:%d-%b}: TC {x.tc.iloc[0]:.1f} BC {x.bc.iloc[0]:.1f} R1 {x.r1.iloc[0]:.1f} S1 {x.s1.iloc[0]:.1f}, "
+          f"previous high {x.pdh.iloc[0]:.1f} low {x.pdl.iloc[0]:.1f}")
+    for k in range(1, len(x) - 1):
+        p, b, n = x.iloc[k - 1], x.iloc[k], x.iloc[k + 1]
+        size, body = b.high - b.low, b.close - b.open
+        if abs(body) < BODY * size or size < .7 * b.atr:
+            continue
+        s = 1 if body > 0 else -1
+        gap = (n.low - p.high) if s > 0 else (p.low - n.high)
+        print(f"  {x.index[k]:%H:%M} {'up' if s > 0 else 'down'} close {b.close:.1f} size/ATR {size / b.atr:.2f} | "
+              f"beyond CPR {bool(b.close > b.tc if s > 0 else b.close < b.bc)} | gap {gap:.1f}")
+
+
 def build(f):
     """id -> (ce, pe, stop, target): two signal arrays and two NIFTY price arrays."""
     made = {}
-    for sid, fn in {"C01": plain, "C02": lambda f, s: smc(f, s, True), "C03": lambda f, s: smc(f, s, False)}.items():
+    for sid, fn in {"C01": plain, "C02": lambda f, s: smc(f, s, True), "C03": lambda f, s: smc(f, s, False), "C04": easy}.items():
         ce, pe = np.zeros(len(f), bool), np.zeros(len(f), bool)
         stop, goal = np.full(len(f), np.nan), np.full(len(f), np.nan)
         for s, sig in ((1, ce), (-1, pe)):

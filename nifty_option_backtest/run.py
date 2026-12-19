@@ -4,6 +4,7 @@ import json
 import pandas as pd
 
 import dhan_data as dd
+import smc
 from engine import backtest
 from report import build
 from strategies import RULES, features, signals
@@ -28,7 +29,17 @@ last = spot.groupby(spot.ts.dt.normalize()).close.last()
 diff = (daily.set_index("date").close.reindex(last.index) - last).abs()
 print(f"Official close vs last trade: median gap {diff.median():.1f}, max {diff.max():.1f} points, {int(diff.isna().sum())} days missing")
 feats = features(spot, daily)
-trades, cover = backtest(spot, feats, signals(feats), dd.option_days(start, end), cfg)
+sigs = signals(feats)
+days = sorted(feats.day.unique())
+for d in days[-2:]:
+    smc.explain(feats, pd.Timestamp(d))
+for sid in smc.RULES:
+    ce, pe, stop, goal = sigs[sid]
+    k = [i for i in range(len(feats)) if (ce[i] or pe[i]) and feats.day.iloc[i] >= days[-min(10, len(days))]]
+    print(sid, "signals in the last 10 days:", ce.sum() + pe.sum(), "in total")
+    for i in k:
+        print(f"  {feats.index[i] + pd.Timedelta(minutes=5):%d-%b %H:%M} {'CE' if ce[i] else 'PE'} at {feats.close.iloc[i]:.1f} SL {stop[i]:.1f} target {goal[i]:.1f}")
+trades, cover = backtest(spot, feats, sigs, dd.option_days(start, end), cfg)
 print(f"{len(RULES)} rules x {len(cfg['exits'])} exits x {len(cfg['premium_divisors'])} premium rules, {len(cover)} days, {len(trades):,} trades")
 build(trades, cover, cfg)
 print(open("results/SUMMARY.md", encoding="utf-8").read())
