@@ -10,7 +10,9 @@ import requests
 
 API = "https://api.dhan.co/v2/charts/"
 DATA = Path("data")
-OFFSETS = ["ATM"] + [f"ATM{s}{n}" for n in range(1, 11) for s in "+-"]
+# Steps from ATM, counted so that minus = in the money. NIFTY/100 is normally an in-the-money premium,
+# so the far out-of-the-money strikes are fetched only on days when they could be the nearest match.
+NEAR, FAR = range(-10, 4), range(4, 11)
 COLS = ["open", "high", "low", "close", "volume", "oi", "strike", "spot"]
 _lock, _next = threading.Lock(), [0.0]
 
@@ -31,9 +33,9 @@ def headers():
 
 def post(path, body):
     for attempt in range(6):
-        with _lock:                                   # about 4 requests a second in total
+        with _lock:                                   # about 4.5 requests (Dhan allows 5) a second in total
             time.sleep(max(0, _next[0] - time.monotonic()))
-            _next[0] = time.monotonic() + 0.26
+            _next[0] = time.monotonic() + 0.22
         try:
             r = requests.post(API + path, json=body, headers=headers(), timeout=90)
         except requests.RequestException as e:
@@ -77,13 +79,18 @@ def spot_window(a, b):
     return to_frame(post("intraday", body), COLS[:5])
 
 
-def option_window(a, b, side, offset, code):
+def option_day(day, side, step, code=1):
+    """One day, one strike step. Dhan answers only one day per request. step: minus = in the money."""
+    n = step if side == "CE" else -step
     body = {"exchangeSegment": "NSE_FNO", "interval": "1", "securityId": 13, "instrument": "OPTIDX",
-            "expiryFlag": "WEEK", "expiryCode": code, "strike": offset,
+            "expiryFlag": "WEEK", "expiryCode": code, "strike": f"ATM{n:+d}" if n else "ATM",
             "drvOptionType": "CALL" if side == "CE" else "PUT", "requiredData": COLS,
-            "fromDate": f"{a:%Y-%m-%d}", "toDate": f"{b:%Y-%m-%d}"}
+            "fromDate": f"{day:%Y-%m-%d}", "toDate": f"{day:%Y-%m-%d}"}
     raw = post("rollingoption", body)
-    return to_frame((raw.get("data") or {}).get(side.lower()), COLS)
+    f = to_frame((raw.get("data") or {}).get(side.lower()), COLS)
+    f = f[f.ts.dt.normalize() == day] if len(f) else f
+    f["side"] = side
+    return f
 
 
 def months(start, end):
@@ -93,38 +100,31 @@ def months(start, end):
         m += pd.offsets.MonthBegin(1)
 
 
-def expiry_residual(code, a, b):
-    """Smallest end-of-day time value of the ATM call. Near zero only if this code is the current weekly expiry."""
-    f = option_window(a, b, "CE", "ATM", code)
-    if f.empty:
-        return None
-    f = f[f.ts.dt.strftime("%H:%M") <= "15:29"]
-    last = f.groupby(f.ts.dt.date).tail(1)
-    tv = (last.close - (last.spot - last.strike).clip(lower=0)) / last.spot * 100
-    return float(tv.min())
+def check_expiry(days):
+    """Make sure code 1 is the nearest weekly expiry: on expiry day the ATM time value must fall to about zero."""
+    left = {}
+    for d in days[-8:]:
+        f = option_day(d, "CE", 0)
+        f = f[f.ts.dt.strftime("%H:%M") <= "15:29"] if len(f) else f
+        if len(f):
+            x = f.iloc[-1]
+            left[f"{d:%d-%b}"] = round(float((x.close - max(x.spot - x.strike, 0)) / x.spot * 100), 3)
+    print("ATM time value at the close, % of spot:", left, flush=True)
+    if not left:
+        raise DhanError("Dhan returned no NIFTY option history for the last 8 trading days")
+    if min(left.values()) > .12:
+        raise DhanError("Expiry code 1 does not behave like the nearest weekly expiry")
 
 
-def find_expiry_code(end):
-    """Dhan's docs and library do not agree on numbering, so measure which code is the nearest weekly expiry."""
-    b = end - pd.Timedelta(days=14)
-    a = b - pd.Timedelta(days=25)
-    seen = {}
-    for code in (0, 1):
-        try:
-            seen[code] = expiry_residual(code, a, b)
-        except DhanError as e:
-            if "HTTP 40" in str(e) and "token" not in str(e):
-                seen[code] = None
-            else:
-                raise
-    print("Expiry-code check (lowest end-of-day ATM time value, % of spot):", seen)
-    ok = {k: v for k, v in seen.items() if v is not None}
-    if not ok:
-        raise DhanError("Dhan returned no expired NIFTY option data. Check the Data API subscription.")
-    best = min(ok, key=ok.get)
-    if ok[best] > 0.12:
-        raise DhanError(f"Neither expiry code behaves like the nearest weekly expiry: {seen}")
-    return best
+def too_high(near, spot):
+    """Sides where even the cheapest strike fetched costs more than 60% of NIFTY/100 at some minute."""
+    s = spot.set_index("ts").close / 100
+    out = []
+    for side, g in near.groupby("side"):
+        low = g.groupby("ts").close.min()
+        if (low > .6 * s.reindex(low.index)).any():
+            out.append(side)
+    return out
 
 
 def save(frame, path):
@@ -134,41 +134,65 @@ def save(frame, path):
     tmp.replace(path)
 
 
-def download(start, end, workers=4):
+def full_days(spot):
+    """Normal sessions only. Muhurat evenings and other short sessions are left out."""
+    n = spot.groupby(spot.ts.dt.normalize()).size()
+    return list(n[n >= 300].index)
+
+
+def download(start, end, workers=8, minutes=285):
+    """Fetch month by month. Returns False if it ran out of time; run again and it continues."""
     start, end = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
-    code = find_expiry_code(end)
-    print("Using expiryCode", code)
-    for a, b, tag in months(start, end):
+    stop_at, checked = time.monotonic() + minutes * 60, False
+    for a, b, tag in reversed(list(months(start, end))):              # newest first
         whole = a.day == 1 and b == a + pd.offsets.MonthEnd(0)
         stem = tag if whole else f"{tag}_part_{a:%d}_{b:%d}"
-        sp = DATA / "spot" / f"{stem}.parquet"
-        op = DATA / "options" / f"{stem}.parquet"
+        sp, op = DATA / "spot" / f"{stem}.parquet", DATA / "options" / f"{stem}.parquet"
         if sp.exists() and op.exists():
             continue
-        # One extra day on each request: end dates may be exclusive. Trimmed straight after.
+        if time.monotonic() > stop_at:
+            return False
         z = b + pd.Timedelta(days=1)
-        inside = lambda f: f[(f.ts >= a) & (f.ts < z)]
-        spot = inside(spot_window(a, z)).drop_duplicates("ts").sort_values("ts")
-        cuts = [(a, b)] if (b - a).days < 28 else [(a, a + pd.Timedelta(days=14)), (a + pd.Timedelta(days=15), b)]
-        jobs = [(x, y + pd.Timedelta(days=1), s, o) for x, y in cuts for s in ("CE", "PE") for o in OFFSETS]
+        spot = spot_window(a, z)
+        spot = spot[(spot.ts >= a) & (spot.ts < z)].drop_duplicates("ts").sort_values("ts")
+        days = full_days(spot)
+        if not days:
+            print(f"{stem}: no trading days", flush=True)
+            continue
+        if not checked:
+            check_expiry(days)
+            checked = True
+        bad = []
 
         def one(j):
-            f = option_window(*j, code)
-            f["side"] = j[2]
-            return f
-        with ThreadPoolExecutor(workers) as pool:
+            try:
+                return option_day(*j)
+            except DhanError as e:
+                if "HTTP 400" not in str(e):
+                    raise
+                bad.append((j, str(e)))
+                return pd.DataFrame()
+
+        def fetch(jobs):
             parts = [f for f in pool.map(one, jobs) if len(f)]
-        if spot.empty or not parts:
-            print(f"{stem}: NO DATA (spot {len(spot)}, option parts {len(parts)})", flush=True)
-            continue
-        opt = inside(pd.concat(parts, ignore_index=True))
+            return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["ts", *COLS, "side"])
+        with ThreadPoolExecutor(workers) as pool:
+            jobs = [(d, s, k) for d in days for s in ("CE", "PE") for k in NEAR]
+            opt = fetch(jobs)
+            more = [(d, s, k) for d in days for s in too_high(opt[opt.ts.dt.normalize() == d], spot) for k in FAR] if len(opt) else []
+            if more:
+                opt = pd.concat([opt, fetch(more)], ignore_index=True)
+        if len(bad) > .02 * len(jobs + more) or opt.empty:
+            raise DhanError(f"{stem}: {len(bad)} of {len(jobs + more)} requests refused. First: {bad[:1]}")
         opt = opt[(opt.open > 0) & (opt.low > 0)].drop_duplicates(["ts", "side", "strike"])
         num = ["open", "high", "low", "close", "spot"]
         opt[num] = opt[num].astype("float32")
         opt["strike"] = opt.strike.round().astype("int32")
         save(spot, sp)
         save(opt.sort_values(["ts", "side", "strike"]), op)
-        print(f"{stem}: {spot.ts.dt.date.nunique()} days, {len(opt):,} option candles", flush=True)
+        print(f"{stem}: {opt.ts.dt.normalize().nunique()} of {len(days)} days, {len(opt):,} option candles, "
+              f"{len(jobs + more)} requests, {len(bad)} refused", flush=True)
+    return True
 
 
 def load_spot(start, end):
@@ -178,7 +202,7 @@ def load_spot(start, end):
     f = pd.concat([pd.read_parquet(p) for p in files]).drop_duplicates("ts").sort_values("ts")
     hm = f.ts.dt.strftime("%H:%M")
     f = f[(hm >= "09:15") & (hm <= "15:29") & (f.ts >= pd.Timestamp(start)) & (f.ts < pd.Timestamp(end) + pd.Timedelta(days=1))]
-    return f.reset_index(drop=True)
+    return f[f.ts.dt.normalize().isin(full_days(f))].reset_index(drop=True)
 
 
 def option_days(start, end):

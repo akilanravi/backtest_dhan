@@ -171,6 +171,9 @@ def test_download(monkeypatch, tmp_path):
     def fake(path, b):
         calls.append(b)
         lo, hi = pd.Timestamp(b["fromDate"][:10]), pd.Timestamp(b["toDate"][:10])
+        if path == "rollingoption":
+            assert lo == hi, "Dhan answers one day per request"
+            hi += pd.Timedelta(days=1)
         if path == "intraday":
             x = spot[(spot.ts >= lo) & (spot.ts < hi)]
             return {"timestamp": epoch(x.ts), **{c: x[c].tolist() for c in dd.COLS[:5]}}
@@ -180,20 +183,36 @@ def test_download(monkeypatch, tmp_path):
         return {"data": {side.lower(): {"timestamp": epoch(x.ts), "volume": [1] * len(x), "oi": [1] * len(x),
                                         **{c: x[c].tolist() for c in ("open", "high", "low", "close", "strike", "spot")}}}}
     monkeypatch.setattr(dd, "post", fake)
-    monkeypatch.setattr(dd, "find_expiry_code", lambda e: 1)
-    dd.download("2026-01-05", "2026-01-20")
+    monkeypatch.setattr(dd, "check_expiry", lambda d: None)
+    monkeypatch.setattr(dd, "FAR", range(4, 11))
+    assert dd.download("2026-01-05", "2026-01-20")
     got = dd.load_spot("2026-01-05", "2026-01-20")
     assert got.ts.dt.date.nunique() == 12 and got.ts.min().strftime("%H:%M") == "09:15"
     day, g = next(iter(dd.option_days("2026-01-05", "2026-01-20")))
-    assert len(g) == len(opts[day]) and set(g.side) == {"CE", "PE"}
+    want = opts[day]
+    k = (want.strike - np.round(want.spot / 50) * 50) / 50 * np.where(want.side == "CE", 1, -1)
+    near = want[k <= 3]
+    assert len(g) >= len(near) and set(g.side) == {"CE", "PE"}
+    m = near.merge(g, on=["ts", "side", "strike"], suffixes=("", "_got"))
+    assert len(m) == len(near) and np.allclose(m.close, m.close_got, rtol=1e-5)
     n = len(calls)
     dd.download("2026-01-05", "2026-01-20")
     assert len(calls) == n                                                          # cached, no second download
 
 
-def test_expiry_code_choice(monkeypatch):
-    monkeypatch.setattr(dd, "expiry_residual", lambda c, a, b: {0: .6, 1: .02}[c])
-    assert dd.find_expiry_code(pd.Timestamp("2026-12-18")) == 1
-    monkeypatch.setattr(dd, "expiry_residual", lambda c, a, b: .6)
+def test_expiry_check(monkeypatch):
+    def fake(last):
+        return lambda d, *_: pd.DataFrame({"ts": [d + pd.Timedelta(hours=15, minutes=29)], "close": [last], "spot": [25010.], "strike": [25000]})
+    days = list(pd.bdate_range("2026-12-01", periods=8))
+    monkeypatch.setattr(dd, "option_day", fake(12.))
+    dd.check_expiry(days)
+    monkeypatch.setattr(dd, "option_day", fake(150.))
     with pytest.raises(dd.DhanError):
-        dd.find_expiry_code(pd.Timestamp("2026-12-18"))
+        dd.check_expiry(days)
+
+
+def test_far_strikes_only_when_needed():
+    ts = pd.Timestamp("2026-01-05 10:00")
+    spot = pd.DataFrame({"ts": [ts], "close": [25000.]})
+    near = pd.DataFrame({"ts": [ts] * 4, "side": ["CE", "CE", "PE", "PE"], "close": [400., 190., 300., 60.]})
+    assert dd.too_high(near, spot) == ["CE"]

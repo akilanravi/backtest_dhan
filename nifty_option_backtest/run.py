@@ -20,8 +20,8 @@ if any(x <= 0 for x in cfg["premium_divisors"]):
     p.error("divisors must be above zero")
 end = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize() - pd.Timedelta(days=1)
 start = end - pd.Timedelta(days=45 if a.mode == "smoke" else int(a.years * 365.25) - 5)
-if a.mode != "backtest-only":
-    dd.download(start, end)
+if a.mode != "backtest-only" and not dd.download(start, end):
+    raise SystemExit("Time limit reached before all months were downloaded. Finished months are kept: run the workflow again.")
 spot = dd.load_spot(start, end)
 feats = features(spot)
 trades, cover = backtest(spot, feats, signals(feats), dd.option_days(start, end), cfg)

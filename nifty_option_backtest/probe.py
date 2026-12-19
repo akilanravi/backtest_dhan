@@ -13,12 +13,8 @@ def day(a, b=None, **k):
     return {"fromDate": a, "toDate": b or a, **k}
 
 
-CASES = {"same day": day("2026-11-10"), "next day": day("2026-11-10", "2026-11-11"),
-         "all fields": day("2026-11-10", requiredData=["open", "high", "low", "close", "iv", "volume", "strike", "oi", "spot"]),
-         "text ids": day("2026-11-10", securityId="13", expiryCode="1"), "expiry-day put": day("2026-11-10", drvOptionType="PUT"),
-         "ATM-10": day("2026-11-10", strike="ATM-10"), "ATM+10": day("2026-11-10", strike="ATM+10"),
-         "latest": day("2026-12-18"), "holiday": day("2026-11-08"), "2025": day("2025-08-05"), "2024": day("2024-06-04"),
-         "2023": day("2023-08-03"), "Jan 2022": day("2022-01-06"), "Dec 2021": day("2021-12-23")}
+CASES = {"one day": day("2026-12-16"), "two days": day("2026-12-16", "2026-12-17"), "three days": day("2026-12-15", "2026-12-17"),
+         "put two days": day("2025-08-05", "2025-08-06", drvOptionType="PUT", strike="ATM-4")}
 
 
 def shape(x):
@@ -37,6 +33,9 @@ def main():
         r = requests.post(dd.API + "rollingoption", json={**BASE, **change}, headers=dd.headers(), timeout=90)
         try:
             body = json.dumps(shape(r.json()))
+            got = (r.json().get("data") or {}).get("ce" if {**BASE, **change}["drvOptionType"] == "CALL" else "pe") or {}
+            days = dd.pd.to_datetime(got.get("timestamp") or [], unit="s", utc=True).tz_convert("Asia/Kolkata")
+            print(name, "candles by date:", dd.pd.Series(days.strftime("%Y-%m-%d")).value_counts().to_dict())
         except ValueError:
             body = r.text
         print(f"CASE {name}: HTTP {r.status_code} {body[:900]}", flush=True)
