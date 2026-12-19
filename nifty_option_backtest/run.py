@@ -1,0 +1,30 @@
+import argparse
+import json
+
+import pandas as pd
+
+import dhan_data as dd
+from engine import backtest
+from report import build
+from strategies import RULES, features, signals
+
+p = argparse.ArgumentParser()
+p.add_argument("--mode", choices=["smoke", "full", "backtest-only"], default="smoke")
+p.add_argument("--years", type=float, default=5)
+p.add_argument("--divisors", default="", help="for example 100 or 100,150,200")
+a = p.parse_args()
+cfg = json.load(open("config.json"))
+if a.divisors.strip():
+    cfg["premium_divisors"] = [float(x) for x in a.divisors.split(",")]
+if any(x <= 0 for x in cfg["premium_divisors"]):
+    p.error("divisors must be above zero")
+end = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize() - pd.Timedelta(days=1)
+start = end - pd.Timedelta(days=45 if a.mode == "smoke" else int(a.years * 365.25) - 5)
+if a.mode != "backtest-only":
+    dd.download(start, end)
+spot = dd.load_spot(start, end)
+feats = features(spot)
+trades, cover = backtest(spot, feats, signals(feats), dd.option_days(start, end), cfg)
+print(f"{len(RULES)} rules x {len(cfg['exits'])} exits x {len(cfg['premium_divisors'])} premium rules, {len(cover)} days, {len(trades):,} trades")
+build(trades, cover, cfg)
+print(open("results/SUMMARY.md", encoding="utf-8").read())

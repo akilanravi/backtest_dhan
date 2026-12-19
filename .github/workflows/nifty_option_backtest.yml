@@ -1,0 +1,53 @@
+name: NIFTY option backtest
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'smoke = last 45 days (run this first), full = all years'
+        type: choice
+        options: [smoke, full]
+        default: smoke
+      years:
+        description: 'Years for full mode (Dhan keeps up to 5)'
+        default: '5'
+      divisors:
+        description: 'Premium = NIFTY / this. Several allowed: 100,150,200'
+        default: '100'
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    defaults:
+      run:
+        working-directory: nifty_option_backtest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11', cache: pip, cache-dependency-path: nifty_option_backtest/requirements.txt}
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q
+      - uses: actions/cache/restore@v4
+        with:
+          path: nifty_option_backtest/data
+          key: nifty-1m-${{ github.run_id }}
+          restore-keys: nifty-1m-
+      - name: Download from Dhan and backtest
+        env:
+          DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+          DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          YEARS: ${{ inputs.years }}
+          DIVISORS: ${{ inputs.divisors }}
+        run: python run.py --mode "$MODE" --years "$YEARS" --divisors "$DIVISORS"
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: nifty_option_backtest/data
+          key: nifty-1m-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        run: test -f results/SUMMARY.md && cat results/SUMMARY.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: nifty-option-backtest, path: nifty_option_backtest/results/, if-no-files-found: ignore}
