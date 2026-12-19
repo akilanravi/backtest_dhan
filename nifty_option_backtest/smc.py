@@ -47,7 +47,7 @@ def plain(f, s):
     return out
 
 
-def smc(f, s, need_sweep):
+def smc(f, s, need_sweep, log=lambda i, t: None):
     o, h, l, c, tc, bc, pdl, *R = side_arrays(f, s)
     bar, atr, out = f.bar.to_numpy(), f.atr.to_numpy(float), {}
     lo = hi = hi1 = np.nan                                         # last confirmed swing low / high
@@ -71,9 +71,11 @@ def smc(f, s, need_sweep):
         if (bar[i] >= 2 and l[i] > h[i - 2] and size >= atr[b] and c[b] - o[b] >= BODY * size and c[b] > tc[i] and c[b] > hi1
                 and (not need_sweep or b - sweep1 <= LIFE)):
             on, touched, top, bot, low, born = True, False, l[i], h[i - 2], np.inf, i
+            log(i, f"gap {abs(bot):.1f} to {abs(top):.1f}")
         elif on:
             if i - born > LIFE or c[i] < bot:
                 on = False
+                log(i, "gap ended: " + ("no retest entry within an hour" if c[i] >= bot else "price closed through it"))
             else:
                 touched = touched or l[i] <= top
                 if touched:
@@ -81,12 +83,14 @@ def smc(f, s, need_sweep):
                     if c[i] > top and c[i] > o[i] and c[i] > tc[i]:
                         on = False
                         x = levels(c[i], min(bot, low), atr[i], [r[i] for r in R])
+                        risk, left = c[i] - min(min(bot, low) - BUFFER * atr[i], c[i] - MIN_STOP * atr[i]), [abs(r[i]) for r in R if r[i] > c[i]][:1]
+                        log(i, f"entry at {abs(c[i]):.1f}, risk {risk:.1f}, next pivot {left}: " + ("SIGNAL" if x else "skipped, target too near"))
                         if x:
                             out[i] = x
     return out
 
 
-def easy(f, s):
+def easy(f, s, log=lambda i, t: None):
     """No sweep and no gap needed. Structure = which side of the last confirmed swing price closed beyond last."""
     o, h, l, c, tc, bc, _, *R = side_arrays(f, s)
     bar, atr, out = f.bar.to_numpy(), f.atr.to_numpy(float), {}
@@ -99,6 +103,8 @@ def easy(f, s):
         if h[j] > h[j - 1] and h[j] > h[j - 2] and h[j] >= h[j + 1] and h[j] >= h[i]:
             hi = h[j]
         trend = 1 if c[i] > hi else -1 if c[i] < lo else trend
+        if bar[i] >= 2 and c[i] > tc[i] and l[i] <= tc[i] + .25 * atr[i]:
+            log(i, f"at CPR edge, close {abs(c[i]):.1f}, structure {trend}, last swing {abs(hi):.1f}, body {(c[i] - o[i]) / (h[i] - l[i]):.2f}, atr {atr[i]:.1f}, low3 {abs(min(l[i - 2:i + 1])):.1f}")
         if (bar[i] >= 2 and trend == 1 and i - last > 3 and c[i] > tc[i] and l[i] <= tc[i] + .25 * atr[i]
                 and c[i] - o[i] >= .5 * (h[i] - l[i]) and c[i] > o[i]):
             last = i
@@ -112,6 +118,15 @@ def easy(f, s):
 def explain(f, day):
     """Every strong candle of one day and the C02 rule that stopped it. For the log."""
     x = f[f.day == day]
+    f = f[f.day <= day]
+    name = lambda i: f"{f.index[i]:%H:%M}"
+    is_day = (f.day == day).to_numpy()
+    say = lambda i, t: is_day[i] and print(f"  TRACE {name(i)} {t}")
+    smc(f, 1, True, lambda i, t: say(i, "CE strict: " + t))
+    smc(f, 1, False, lambda i, t: say(i, "CE balanced: " + t))
+    smc(f, -1, False, lambda i, t: say(i, "PE balanced: " + t))
+    easy(f, 1, lambda i, t: say(i, "CE easy: " + t))
+    easy(f, -1, lambda i, t: say(i, "PE easy: " + t))
     print(f"EXPLAIN {day:%d-%b}: TC {x.tc.iloc[0]:.1f} BC {x.bc.iloc[0]:.1f} R1 {x.r1.iloc[0]:.1f} S1 {x.s1.iloc[0]:.1f}, "
           f"previous high {x.pdh.iloc[0]:.1f} low {x.pdl.iloc[0]:.1f}")
     for k in range(1, len(x) - 1):
