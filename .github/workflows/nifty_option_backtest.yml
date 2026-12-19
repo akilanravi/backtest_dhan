@@ -5,7 +5,7 @@ on:
       mode:
         description: 'smoke = last 45 days (run this first), full = all years'
         type: choice
-        options: [smoke, full]
+        options: [smoke, full, probe]
         default: smoke
       years:
         description: 'Years for full mode (Dhan keeps up to 5)'
@@ -40,7 +40,8 @@ jobs:
           MODE: ${{ inputs.mode }}
           YEARS: ${{ inputs.years }}
           DIVISORS: ${{ inputs.divisors }}
-        run: python run.py --mode "$MODE" --years "$YEARS" --divisors "$DIVISORS"
+        run: |
+          if [ "$MODE" = probe ]; then python probe.py; else python run.py --mode "$MODE" --years "$YEARS" --divisors "$DIVISORS"; fi
       - uses: actions/cache/save@v4
         if: always()
         with:
