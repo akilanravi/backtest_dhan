@@ -133,15 +133,17 @@ def backtest(spot1, feats, sigs, day_iter, cfg):
                 picks[key] = r
             return picks[key]
 
-        for sid, (ce, pe) in sigs.items():
-            order = [(int(m), "CE" if ce[b] else "PE") for b, m in zip(bars, bmin)
+        for sid, (ce, pe, *own) in sigs.items():
+            order = [(int(m), "CE" if ce[b] else "PE", b) for b, m in zip(bars, bmin)
                      if (ce[b] or pe[b]) and first <= m + 1 <= lastent]
             if not order:
                 continue
             for div in cfg["premium_divisors"]:
                 for xi, x in enumerate(exits):
+                    if x["on"] == "chart" and not own:
+                        continue
                     free, n, lost = -1, 0, 0
-                    for m, side in order:
+                    for m, side, b in order:
                         if n >= cfg["max_trades_per_day"] or lost >= cfg["max_consecutive_losses"]:
                             break
                         if m < free:
@@ -150,13 +152,19 @@ def backtest(spot1, feats, sigs, day_iter, cfg):
                         if e is None:
                             skipped += 1
                             continue
-                        key = (div, side, m, xi)
+                        key = (div, side, m, xi, sid if x["on"] == "chart" else "")
+                        way, sl, tgt = (1.0 if side == "CE" else -1.0), x.get("sl"), x.get("tgt")
+                        if x["on"] == "chart":
+                            ref = S[0, m + 1]
+                            sl, tgt = (ref - own[0][b]) / ref * 100 * way, (own[1][b] - ref) / ref * 100 * way
+                            if sl <= 0 or tgt <= 0:          # opened beyond the stop or target: no trade
+                                continue
                         if key not in done:
                             k, strike, target, seen, raw = e
                             A = cubes[side][1][k]
                             buy = raw * (1 + slip)
-                            j, px, why = run_exit(A[0], A[1], A[2], A[3], m + 1, off, buy, 1.0 if side == "CE" else -1.0,
-                                                  float(x["sl"]), float(x["tgt"]), x["trail"], x.get("breakeven", False), x["on"] == "spot",
+                            j, px, why = run_exit(A[0], A[1], A[2], A[3], m + 1, off, buy, way,
+                                                  float(sl), float(tgt), x["trail"], x.get("breakeven", False), x["on"] != "premium",
                                                   S[0], S[1], S[2], S[0, m + 1])
                             sell = px * (1 - slip)
                             gross = (sell - buy) * lot

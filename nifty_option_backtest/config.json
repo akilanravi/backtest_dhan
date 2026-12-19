@@ -23,6 +23,7 @@
     {"name": "SPOT SL0.5 TGT1.0 BE+TRAIL", "on": "spot", "sl": 0.5, "tgt": 1.0, "trail": true, "breakeven": true},
     {"name": "SPOT SL0.4 TGT1.0 BE+TRAIL", "on": "spot", "sl": 0.4, "tgt": 1.0, "trail": true, "breakeven": true},
     {"name": "SPOT SL0.5 TGT0.7 BE+TRAIL", "on": "spot", "sl": 0.5, "tgt": 0.7, "trail": true, "breakeven": true},
-    {"name": "SPOT SL0.4 TGT0.7 BE+TRAIL", "on": "spot", "sl": 0.4, "tgt": 0.7, "trail": true, "breakeven": true}
+    {"name": "SPOT SL0.4 TGT0.7 BE+TRAIL", "on": "spot", "sl": 0.4, "tgt": 0.7, "trail": true, "breakeven": true},
+    {"name": "CHART SL + R1/S1", "on": "chart", "trail": false, "breakeven": true}
   ]
 }

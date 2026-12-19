@@ -104,6 +104,19 @@ def pairs(days):
     return out
 
 
+def daily(start, end):
+    """Official daily candles, always fetched fresh (one request)."""
+    path = DATA / "daily.parquet"
+    body = {"securityId": "13", "exchangeSegment": "IDX_I", "instrument": "INDEX", "expiryCode": 0, "oi": False,
+            "fromDate": f"{pd.Timestamp(start) - pd.Timedelta(days=15):%Y-%m-%d}", "toDate": f"{pd.Timestamp(end) + pd.Timedelta(days=1):%Y-%m-%d}"}
+    f = to_frame(post("historical", body), COLS[:5])
+    if f.empty:
+        raise DhanError("Dhan returned no daily NIFTY candles")
+    f = f.assign(date=f.ts.dt.normalize()).drop_duplicates("date")[["date", "high", "low", "close"]]
+    save(f, path)
+    return f
+
+
 def months(start, end):
     m = start.replace(day=1)
     while m <= end:

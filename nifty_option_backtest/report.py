@@ -60,6 +60,7 @@ def build(trades, cover, cfg, out=Path("results")):
         ["Period", f"{days.iloc[0]:%d-%b-%Y} to {days.iloc[-1]:%d-%b-%Y} ({len(days)} trading days with option data)"],
         ["Old / new split", f"Ranking uses dates before {cut:%d-%b-%Y}. Dates from then on are the unseen check"],
         ["PASS means", f"At least {cfg['min_trades']} trades, profit after costs in BOTH periods, better average than random entries, and t_stat of {cfg['min_t_stat']} or more (too strong to be ordinary luck)"],
+        ["CHART exit", "C01 to C03 only: stop and target come from the chart (gap or CPR, and the next pivot), stop to entry at 1:1. No random benchmark for this exit"],
         ["Strike rule", "Option whose premium is nearest NIFTY / divisor at the signal candle close"],
         ["Fills", "Next minute's open, with slippage; stop checked before target inside each 1-minute candle"],
         ["Position", f"{cfg['lots']} lot, a strategy stops for the day after {cfg['max_consecutive_losses']} losses in a row, square off {cfg['square_off']}"],

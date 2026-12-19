@@ -12,6 +12,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import smc
+
 
 def rma(s, n):
     return s.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
@@ -85,8 +87,11 @@ def confirmed(f):
     return out
 
 
-def features(m1):
-    """1-minute spot -> 5-minute candles with every indicator the rules use."""
+def features(m1, daily=None):
+    """1-minute spot -> 5-minute candles with every indicator the rules use.
+
+    daily: official daily candles (date, high, low, close) for CPR and pivots. NIFTY's official close is not its last trade.
+    """
     f = m1.set_index("ts").resample("5min").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna(subset=["open"])
     h, l, c = f.high, f.low, f.close
@@ -120,12 +125,16 @@ def features(m1):
     f["vwap"] = (tp * f.volume).groupby(day).cumsum() / f.volume.groupby(day).cumsum().replace(0, np.nan)
     f["orh"] = h.where(f.bar < 3).groupby(day).transform("max").where(f.bar >= 3)
     f["orl"] = l.where(f.bar < 3).groupby(day).transform("min").where(f.bar >= 3)
-    x = f.groupby(day).agg(H=("high", "max"), L=("low", "min"), C=("close", "last")).shift()
+    x = f.groupby(day).agg(H=("high", "max"), L=("low", "min"), C=("close", "last"))
+    if daily is not None:
+        x = x.assign(**{k: daily.set_index("date")[c].reindex(x.index).fillna(x[k]) for k, c in {"H": "high", "L": "low", "C": "close"}.items()})
+    x = x.shift()
     P, B = (x.H + x.L + x.C) / 3, (x.H + x.L) / 2
     tc, bc = np.maximum(B, 2 * P - B), np.minimum(B, 2 * P - B)
     width = (tc - bc) / P
     narrow = (width <= width.rolling(20, min_periods=5).median()).astype(float)
-    for k, v in {"tc": tc, "bc": bc, "r1": 2 * P - x.L, "s1": 2 * P - x.H, "narrow": narrow}.items():
+    for k, v in {"tc": tc, "bc": bc, "r1": 2 * P - x.L, "s1": 2 * P - x.H, "narrow": narrow,
+                 "r2": P + x.H - x.L, "s2": P - x.H + x.L, "r3": x.H + 2 * (P - x.L), "s3": x.L - 2 * (x.H - P), "pdh": x.H, "pdl": x.L}.items():
         f[k] = day.map(v)
     return f
 
@@ -168,6 +177,7 @@ WORDS = {
 RULES = {r["id"]: (r["name"], r["ce"], r["pe"], float(r["sl_pct"]), float(r["tgt_pct"]))
          for r in csv.DictReader(open(Path(__file__).with_name("strategies.csv"), encoding="utf-8"))}
 RULES["ST50"] = ("Supertrend 50% alone", "ST(10,2) Bullish (50% Retest)", "ST(10,2) Bearish (50% Retest)", .5, 1.0)
+RULES.update(smc.RULES)
 RULES["RANDOM"] = ("Random entry (benchmark)", "Coin flip", "Coin flip", .5, 1.0)
 
 
@@ -186,4 +196,6 @@ def signals(f):
         ok &= (f.bar >= 2).to_numpy()
         return ok & ~np.r_[False, ok[:-1]]
     r = np.random.default_rng(7).random(len(f))
-    return {sid: (r < .02, r > .98) if sid == "RANDOM" else (true(ce), true(pe)) for sid, (_, ce, pe, _, _) in RULES.items()}
+    own = smc.build(f)          # these four-part entries also carry their own stop and target
+    return {sid: own[sid] if sid in own else (r < .02, r > .98) if sid == "RANDOM" else (true(ce), true(pe))
+            for sid, (_, ce, pe, _, _) in RULES.items()}

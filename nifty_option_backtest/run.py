@@ -23,7 +23,11 @@ start = end - pd.Timedelta(days=45 if a.mode == "smoke" else int(a.years * 365.2
 if a.mode != "backtest-only" and not dd.download(start, end):
     raise SystemExit("Time limit reached before all months were downloaded. Finished months are kept: run the workflow again.")
 spot = dd.load_spot(start, end)
-feats = features(spot)
+daily = pd.read_parquet(dd.DATA / "daily.parquet") if a.mode == "backtest-only" else dd.daily(start, end)
+last = spot.groupby(spot.ts.dt.normalize()).close.last()
+diff = (daily.set_index("date").close.reindex(last.index) - last).abs()
+print(f"Official close vs last trade: median gap {diff.median():.1f}, max {diff.max():.1f} points, {int(diff.isna().sum())} days missing")
+feats = features(spot, daily)
 trades, cover = backtest(spot, feats, signals(feats), dd.option_days(start, end), cfg)
 print(f"{len(RULES)} rules x {len(cfg['exits'])} exits x {len(cfg['premium_divisors'])} premium rules, {len(cover)} days, {len(trades):,} trades")
 build(trades, cover, cfg)

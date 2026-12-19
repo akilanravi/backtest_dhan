@@ -1,0 +1,212 @@
+//@version=6
+// CPR + SMC for NIFTY 50, 5-minute chart. Same entry, stop-loss and target rules as smc.py in the backtest.
+// 1 Sweep of a swing / previous-day low  2 Strong close above TC leaving a gap  3 Retest  4 Green close above the gap
+// PE is the exact mirror. Research tool: it does not know option premiums and places no real orders.
+strategy("CPR + SMC NIFTY entry, SL, target", overlay = true, initial_capital = 100000, default_qty_type = strategy.fixed, default_qty_value = 1, max_boxes_count = 200, max_lines_count = 300, max_labels_count = 300)
+
+needSweep = input.bool(true, "Need a liquidity sweep (C02). Off = C03")
+life      = input.int(12, "Sweep and gap stay valid (candles)", minval = 1)
+bodyPart  = input.float(0.6, "Break candle body, part of its range", minval = 0.1, maxval = 1.0, step = 0.05)
+bufferAtr = input.float(0.1, "Stop beyond the gap (ATR)", minval = 0.0, step = 0.05)
+minStop   = input.float(0.5, "Smallest stop distance (ATR)", minval = 0.0, step = 0.1)
+minRR     = input.float(1.5, "Smallest reward : risk", minval = 0.5, step = 0.1)
+useBE     = input.bool(true, "Move stop to entry at 1:1")
+maxLosses = input.int(2, "Stop for the day after losses in a row", minval = 1)
+divisor   = input.float(100, "Option premium = NIFTY / this", minval = 1)
+showLevels = input.bool(true, "Show CPR and pivots")
+string TZ = "Asia/Kolkata"
+
+if barstate.isfirst and timeframe.period != "5"
+    runtime.error("Please use the 5-minute chart")
+
+// Previous day's official high, low, close: fixed for the whole day, so no repainting
+[dH, dL, dC] = request.security(syminfo.tickerid, "D", [high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
+float P  = (dH + dL + dC) / 3
+float B  = (dH + dL) / 2
+float TC = math.max(B, 2 * P - B)
+float BC = math.min(B, 2 * P - B)
+float R1 = 2 * P - dL
+float S1 = 2 * P - dH
+float R2 = P + dH - dL
+float S2 = P - dH + dL
+float R3 = dH + 2 * (P - dL)
+float S3 = dL - 2 * (dH - P)
+
+int dayNow = dayofmonth(time, TZ)
+bool newDay = na(dayNow[1]) or dayNow != dayNow[1]
+var int dayBar = 0
+dayBar := newDay ? 0 : dayBar + 1
+float atr = ta.atr(14)
+float atr1 = atr[1]
+
+// Swing points need two candles on each side, so they are known two candles later
+bool isSwL = low[2] < low[3] and low[2] < low[4] and low[2] <= low[1] and low[2] <= low
+bool isSwH = high[2] > high[3] and high[2] > high[4] and high[2] >= high[1] and high[2] >= high
+var float swL = na
+var float swH = na
+float swL1 = swL
+float swH1 = swH
+if isSwL
+    swL := low[2]
+if isSwH
+    swH := high[2]
+
+// Step 1: sweeps
+var int swpL = -999
+var int swpH = -999
+if newDay
+    swpL := -999
+    swpH := -999
+int swpL1 = swpL
+int swpH1 = swpH
+if (low < swL and close > swL) or (low < dL and close > dL)
+    swpL := bar_index
+if (high > swH and close < swH) or (high > dH and close < dH)
+    swpH := bar_index
+
+// Step 2: strong break that leaves a gap
+float size1 = high[1] - low[1]
+float body1 = close[1] - open[1]
+bool bigUp = size1 >= atr1 and body1 >= bodyPart * size1 and close[1] > TC and close[1] > swH1
+bool bigDn = size1 >= atr1 and -body1 >= bodyPart * size1 and close[1] < BC and close[1] < swL1
+bool gapUp = dayBar >= 2 and low > high[2] and bigUp and (not needSweep or bar_index - 1 - swpL1 <= life)
+bool gapDn = dayBar >= 2 and high < low[2] and bigDn and (not needSweep or bar_index - 1 - swpH1 <= life)
+
+// Steps 3 and 4: retest and confirmation
+var bool onL = false
+var bool hitL = false
+var float topL = na
+var float botL = na
+var float lowL = na
+var int bornL = 0
+bool sigL = false
+float slL = na
+float tgL = na
+if newDay
+    onL := false
+if gapUp
+    onL := true
+    hitL := false
+    topL := low
+    botL := high[2]
+    lowL := low
+    bornL := bar_index
+    box.new(bar_index - 2, topL, bar_index + life, botL, border_color = color.new(color.teal, 40), bgcolor = color.new(color.teal, 85))
+else if onL
+    if bar_index - bornL > life or close < botL
+        onL := false
+    else
+        if low <= topL
+            hitL := true
+        if hitL
+            lowL := math.min(lowL, low)
+            if close > topL and close > open and close > TC
+                onL := false
+                slL := math.min(math.min(botL, lowL) - bufferAtr * atr, close - minStop * atr)
+                tgL := R1 > close ? R1 : R2 > close ? R2 : R3 > close ? R3 : na
+                sigL := not na(tgL) and tgL - close >= minRR * (close - slL)
+
+var bool onS = false
+var bool hitS = false
+var float topS = na
+var float botS = na
+var float highS = na
+var int bornS = 0
+bool sigS = false
+float slS = na
+float tgS = na
+if newDay
+    onS := false
+if gapDn
+    onS := true
+    hitS := false
+    topS := low[2]
+    botS := high
+    highS := high
+    bornS := bar_index
+    box.new(bar_index - 2, topS, bar_index + life, botS, border_color = color.new(color.red, 40), bgcolor = color.new(color.red, 85))
+else if onS
+    if bar_index - bornS > life or close > topS
+        onS := false
+    else
+        if high >= botS
+            hitS := true
+        if hitS
+            highS := math.max(highS, high)
+            if close < botS and close < open and close < BC
+                onS := false
+                slS := math.max(math.max(topS, highS) + bufferAtr * atr, close + minStop * atr)
+                tgS := S1 < close ? S1 : S2 < close ? S2 : S3 < close ? S3 : na
+                sigS := not na(tgS) and close - tgS >= minRR * (slS - close)
+
+// Time and daily limits (a candle's close is the moment of entry)
+int hm = hour(time_close, TZ) * 100 + minute(time_close, TZ)
+bool entryTime = hm >= 930 and hm <= 1415
+bool squareOff = hm >= 1515
+var int lossRun = 0
+if newDay
+    lossRun := 0
+if strategy.closedtrades > strategy.closedtrades[1]
+    lossRun := strategy.closedtrades.profit(strategy.closedtrades - 1) < 0 ? lossRun + 1 : 0
+bool canTrade = entryTime and strategy.position_size == 0 and lossRun < maxLosses and barstate.isconfirmed
+bool buyCE = sigL and canTrade
+bool buyPE = sigS and canTrade
+
+// Orders on the NIFTY chart. Filled at the next candle's open
+var float sl = na
+var float tg = na
+var float risk = na
+var float best = na
+if buyCE
+    sl := slL
+    tg := tgL
+    strategy.entry("CE", strategy.long)
+if buyPE
+    sl := slS
+    tg := tgS
+    strategy.entry("PE", strategy.short)
+
+bool opened = strategy.position_size != 0 and strategy.position_size[1] == 0
+float entryPx = strategy.position_avg_price
+if opened
+    risk := math.abs(entryPx - sl)
+    best := entryPx
+if strategy.position_size > 0
+    best := math.max(best, high)
+    if useBE and best - entryPx >= risk
+        sl := math.max(sl, entryPx)
+if strategy.position_size < 0
+    best := math.min(best, low)
+    if useBE and entryPx - best >= risk
+        sl := math.min(sl, entryPx)
+if buyCE or strategy.position_size > 0
+    strategy.exit("CE exit", "CE", stop = sl, limit = tg, comment_loss = "SL / entry", comment_profit = "Target")
+if buyPE or strategy.position_size < 0
+    strategy.exit("PE exit", "PE", stop = sl, limit = tg, comment_loss = "SL / entry", comment_profit = "Target")
+if squareOff
+    strategy.close_all(comment = "15:15")
+
+// Labels and alerts
+string premium = str.tostring(close / divisor, "#")
+if buyCE
+    string t = "BUY CE\nPremium near " + premium + "\nEntry " + str.tostring(close, "#.0") + "\nSL " + str.tostring(slL, "#.0") + "\nTarget " + str.tostring(tgL, "#.0")
+    label.new(bar_index, low, t, style = label.style_label_up, color = color.teal, textcolor = color.white, size = size.small)
+    alert("NIFTY " + t, alert.freq_once_per_bar_close)
+if buyPE
+    string t = "BUY PE\nPremium near " + premium + "\nEntry " + str.tostring(close, "#.0") + "\nSL " + str.tostring(slS, "#.0") + "\nTarget " + str.tostring(tgS, "#.0")
+    label.new(bar_index, high, t, style = label.style_label_down, color = color.red, textcolor = color.white, size = size.small)
+    alert("NIFTY " + t, alert.freq_once_per_bar_close)
+
+// Lines
+bool inTrade = strategy.position_size != 0
+plot(inTrade ? sl : na, "Stop-loss", color.red, 2, plot.style_linebr)
+plot(inTrade ? tg : na, "Target", color.green, 2, plot.style_linebr)
+plot(inTrade ? entryPx : na, "Entry", color.blue, 1, plot.style_linebr)
+pTC = plot(showLevels and not newDay ? TC : na, "TC", color.purple, 1, plot.style_linebr)
+pBC = plot(showLevels and not newDay ? BC : na, "BC", color.purple, 1, plot.style_linebr)
+fill(pTC, pBC, color.new(color.purple, 85), "CPR")
+plot(showLevels and not newDay ? P : na, "Pivot", color.new(color.purple, 30), 1, plot.style_linebr)
+plot(showLevels and not newDay ? R1 : na, "R1", color.new(color.green, 30), 1, plot.style_linebr)
+plot(showLevels and not newDay ? S1 : na, "S1", color.new(color.red, 30), 1, plot.style_linebr)
+plotshape(swpL == bar_index, "Sweep low", shape.triangleup, location.belowbar, color.orange, size = size.tiny)
+plotshape(swpH == bar_index, "Sweep high", shape.triangledown, location.abovebar, color.orange, size = size.tiny)

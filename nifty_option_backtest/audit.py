@@ -35,6 +35,7 @@ def main():
     print("RANDOM\n" + r[r.id == "RANDOM"][c].round(2).to_string(index=False))
     print("BEST BY TOTAL NET\n" + r.sort_values("net_rs", ascending=False).head(15)[c].round(2).to_string(index=False))
     print("EXCEL EXITS\n" + r[r.excel_exit == "YES"].sort_values("net_rs", ascending=False)[c].round(2).to_string(index=False))
+    print("CPR + SMC\n" + r[r.id.str.startswith("C")].sort_values(["id", "net_rs"], ascending=[True, False])[c].round(2).to_string(index=False))
     y = t.assign(y=t.date.dt.year).groupby(["id", "exit", "y"]).net.sum().unstack()
     top = r.sort_values("net_rs", ascending=False).head(10)
     print("YEARLY NET, BEST 10\n" + y.loc[list(zip(top.id, top.exit))].round(0).to_string())

@@ -115,7 +115,7 @@ def test_no_future_data(result):
     for sid in full:
         if sid != "RANDOM":
             for x, y in zip(full[sid], part[sid]):
-                assert (x[:cut] == y).all(), sid
+                assert np.array_equal(x[:cut], y, equal_nan=x.dtype.kind == "f"), sid
 
 
 def test_two_losses_stop_the_day(result):
@@ -130,7 +130,7 @@ def test_all_96_rules(result):
     ids = [k for k in RULES if k[0] == "S" and k != "ST50"]
     assert ids == [f"S{i:02d}" for i in range(1, 97)]
     assert len({v[1] for k, v in RULES.items() if k in ids}) == 96
-    used = {w.strip() for k, v in RULES.items() if k != "RANDOM" for r in v[1:3] for w in r.split(";")}
+    used = {w.strip() for k, v in RULES.items() if k[0] == "S" for r in v[1:3] for w in r.split(";")}
     assert used == set(WORDS)
     sig = signals(f)
     for sid in ids:
@@ -145,6 +145,43 @@ def test_parabolic_sar_side():
     h = np.r_[np.arange(10., 40), np.arange(39., 5, -1)]
     s = strategies.parabolic(h, h - 1)
     assert (s[5:28] < h[5:28] - 1).all() and (s[-15:] > h[-15:]).all()
+
+
+def test_smc_levels(result):
+    cfg, _, _, f, t, _ = result
+    sig = signals(f)
+    for sid in ("C01", "C03"):
+        ce, pe, stop, goal = sig[sid]
+        assert ce.sum() and pe.sum()
+        c = f.close.to_numpy()
+        assert (stop[ce] < c[ce]).all() and (goal[ce] - c[ce] >= 1.5 * (c[ce] - stop[ce]) - 1e-9).all()
+        assert (stop[pe] > c[pe]).all() and (c[pe] - goal[pe] >= 1.5 * (stop[pe] - c[pe]) - 1e-9).all()
+    assert set(t[t.exit.str.startswith("CHART")].id) <= {"C01", "C02", "C03"}
+
+
+def test_smc_textbook_call():
+    """The drawing: sweep, strong break leaving a gap, retest, green close. And its exact mirror for the put."""
+    o = [105, 104, 102, 101, 102, 103, 102, 101, 99.5, 101, 106, 107, 105.5, 106.5]
+    c = [104, 102, 101, 102, 103, 102, 101, 100, 101, 106, 107, 105.5, 104.6, 108]
+    h = [105.5, 104.5, 102.5, 102.5, 103.5, 103.2, 102.2, 101.2, 101.5, 106.5, 107.5, 107.2, 106, 108.5]
+    l = [103.5, 101.5, 99.8, 100.5, 101.5, 101.5, 100.5, 99.9, 98.5, 100.8, 104.5, 105.2, 104, 106]
+    c[12], o[13], l[13] = 104.6, 104.8, 104.2
+    f = pd.DataFrame({"open": o, "high": h, "low": l, "close": c})
+    f = f.assign(bar=range(len(f)), atr=2., tc=104., bc=103., pdl=95., pdh=130., r1=125., r2=130., r3=140., s1=80., s2=70., s3=60.)
+    got = strategies.smc.smc(f, 1, True)
+    assert list(got) == [13]
+    stop, goal = got[13]
+    assert goal == 125 and stop == pytest.approx(101.5 - .2)
+    m = f.assign(open=-f.open, close=-f.close, high=-f.low, low=-f.high, tc=-f.bc, bc=-f.tc, pdh=-f.pdl, pdl=-f.pdh,
+                 s1=-f.r1, s2=-f.r2, s3=-f.r3, r1=-f.s1, r2=-f.s2, r3=-f.s3)
+    assert strategies.smc.smc(m, -1, True) == got
+
+
+def test_official_daily_close_is_used():
+    spot, _ = market(4)
+    d = pd.DataFrame({"date": spot.ts.dt.normalize().unique()}).assign(high=25100., low=24900., close=25060.)
+    f = features(spot, d)
+    assert f.r1.dropna().iloc[-1] == pytest.approx(2 * (25100 + 24900 + 25060) / 3 - 24900)
 
 
 def test_lots_and_stt():
