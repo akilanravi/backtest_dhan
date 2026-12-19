@@ -16,8 +16,9 @@ divisor   = input.float(100, "Option premium = NIFTY / this", minval = 1)
 showLevels = input.bool(true, "Show CPR and pivots")
 string TZ = "Asia/Kolkata"
 
-if barstate.isfirst and timeframe.period != "5"
-    runtime.error("Please use the 5-minute chart")
+bool rightChart = timeframe.period == "5"
+if barstate.islast and not rightChart
+    label.new(bar_index, high, "Use the 5-minute chart", color = color.orange, textcolor = color.white)
 
 // Previous day's official high, low, close: fixed for the whole day, so no repainting
 [dH, dL, dC] = request.security(syminfo.tickerid, "D", [high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
@@ -148,7 +149,7 @@ if newDay
     lossRun := 0
 if strategy.closedtrades > strategy.closedtrades[1]
     lossRun := strategy.closedtrades.profit(strategy.closedtrades - 1) < 0 ? lossRun + 1 : 0
-bool canTrade = entryTime and strategy.position_size == 0 and lossRun < maxLosses and barstate.isconfirmed
+bool canTrade = rightChart and entryTime and strategy.position_size == 0 and lossRun < maxLosses and barstate.isconfirmed
 bool buyCE = sigL and canTrade
 bool buyPE = sigS and canTrade
 
