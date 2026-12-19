@@ -4,9 +4,11 @@
 // PE is the exact mirror. Research tool: it does not know option premiums and places no real orders.
 strategy("CPR + SMC NIFTY entry, SL, target", overlay = true, initial_capital = 100000, default_qty_type = strategy.fixed, default_qty_value = 1, max_boxes_count = 200, max_lines_count = 300, max_labels_count = 300)
 
-mode      = input.string("Easy", "Mode", options = ["Easy", "Balanced", "Strict"], tooltip = "Easy (C04): trend + retest of the CPR edge. Balanced (C03): strong break + gap retest. Strict (C02): Balanced plus a sweep first.")
+mode      = input.string("Breakout", "Mode", options = ["Breakout", "Easy", "Balanced", "Strict"], tooltip = "Breakout (C01): close crosses the CPR, most signals. Easy (C04): trend + retest of the CPR edge. Balanced (C03): strong break + gap retest. Strict (C02): Balanced plus a sweep first.")
 bool needSweep = mode == "Strict"
 bool easyMode = mode == "Easy"
+bool breakMode = mode == "Breakout"
+bool smcMode = mode == "Balanced" or mode == "Strict"
 life      = input.int(12, "Sweep and gap stay valid (candles)", minval = 1)
 bodyPart  = input.float(0.6, "Break candle body, part of its range", minval = 0.1, maxval = 1.0, step = 0.05)
 bufferAtr = input.float(0.1, "Stop beyond the gap (ATR)", minval = 0.0, step = 0.05)
@@ -99,7 +101,7 @@ if gapUp
     botL := high[2]
     lowL := low
     bornL := bar_index
-    if not easyMode
+    if smcMode
         box.new(bar_index - 2, topL, bar_index + life, botL, border_color = color.new(color.teal, 40), bgcolor = color.new(color.teal, 85))
 else if onL
     if bar_index - bornL > life or close < botL
@@ -133,7 +135,7 @@ if gapDn
     botS := high
     highS := high
     bornS := bar_index
-    if not easyMode
+    if smcMode
         box.new(bar_index - 2, topS, bar_index + life, botS, border_color = color.new(color.red, 40), bgcolor = color.new(color.red, 85))
 else if onS
     if bar_index - bornS > life or close > topS
@@ -170,6 +172,21 @@ if easyMode
         float needS = minRR * (slS - close)
         tgS := close - S1 >= needS ? S1 : close - S2 >= needS ? S2 : close - S3 >= needS ? S3 : na
         sigS := not na(tgS)
+        skipRR := not sigS
+
+// Breakout mode: the candle that closes across the CPR. Stop beyond the other side of the CPR
+if breakMode
+    sigL := false
+    sigS := false
+    if dayBar >= 1 and close > TC and close[1] <= TC
+        slL := math.min(BC - bufferAtr * atr, close - minStop * atr)
+        tgL := R1 > close ? R1 : R2 > close ? R2 : R3 > close ? R3 : na
+        sigL := not na(tgL) and tgL - close >= minRR * (close - slL)
+        skipRR := not sigL
+    if dayBar >= 1 and close < BC and close[1] >= BC
+        slS := math.max(TC + bufferAtr * atr, close + minStop * atr)
+        tgS := S1 < close ? S1 : S2 < close ? S2 : S3 < close ? S3 : na
+        sigS := not na(tgS) and close - tgS >= minRR * (slS - close)
         skipRR := not sigS
 
 // Time and daily limits (a candle's close is the moment of entry)
@@ -230,6 +247,24 @@ if buyPE
     label.new(bar_index, high, t, style = label.style_label_down, color = color.red, textcolor = color.white, size = size.small)
     alert("NIFTY " + t, alert.freq_once_per_bar_close)
 
+// Exit label: reason and NIFTY points
+if strategy.closedtrades > strategy.closedtrades[1]
+    int n = strategy.closedtrades - 1
+    float pts = strategy.closedtrades.profit(n)
+    bool wasCE = strategy.closedtrades.size(n) > 0
+    string why = strategy.closedtrades.exit_comment(n)
+    string t = "EXIT " + (wasCE ? "CE" : "PE") + "\n" + why + "\n" + (pts > 0 ? "+" : "") + str.tostring(pts, "#.0") + " pts"
+    label.new(bar_index, wasCE ? high : low, t, style = wasCE ? label.style_label_down : label.style_label_up, color = pts > 0 ? color.green : color.gray, textcolor = color.white, size = size.small)
+
+// Remember the last signal, so the panel always has something to show
+var string lastText = "none on this chart yet"
+var int todayCount = 0
+if newDay
+    todayCount := 0
+if buyCE or buyPE
+    todayCount += 1
+    lastText := (buyCE ? "CE " : "PE ") + str.format_time(time_close, "dd MMM HH:mm", TZ) + " at " + str.tostring(close, "#")
+
 // What the script is waiting for
 if showWhy and barstate.islast
     string side = close > TC ? "Above CPR: CE only" : close < BC ? "Below CPR: PE only" : "Inside CPR: no trade"
@@ -240,6 +275,8 @@ if showWhy and barstate.islast
         wait := "Outside 09:30 to 14:15"
     else if strategy.position_size != 0
         wait := "In a trade"
+    else if breakMode
+        wait += close > TC ? "close below BC, or back in and out above TC" : close < BC ? "close above TC, or back in and out below BC" : "close outside CPR"
     else if easyMode
         wait += close > TC ? (trend == 1 ? "pullback to TC" : "close above last swing high") : close < BC ? (trend == -1 ? "pullback to BC" : "close below last swing low") : "close outside CPR"
     else if onL or onS
@@ -248,10 +285,11 @@ if showWhy and barstate.islast
         wait += "a sweep"
     else
         wait += "strong break that leaves a gap"
-    var table box1 = table.new(position.bottom_right, 1, 3, bgcolor = color.new(color.gray, 80), border_width = 1)
+    var table box1 = table.new(position.bottom_right, 1, 4, bgcolor = color.new(color.gray, 80), border_width = 1)
     table.cell(box1, 0, 0, mode + " mode, trend " + (trend == 1 ? "up" : trend == -1 ? "down" : "none"), text_color = color.blue, text_halign = text.align_left)
     table.cell(box1, 0, 1, side, text_color = color.blue, text_halign = text.align_left)
     table.cell(box1, 0, 2, wait, text_color = color.blue, text_halign = text.align_left)
+    table.cell(box1, 0, 3, "Signals today: " + str.tostring(todayCount) + ". Last: " + lastText, text_color = color.blue, text_halign = text.align_left)
 
 // Lines
 bool inTrade = strategy.position_size != 0
@@ -264,6 +302,7 @@ fill(pTC, pBC, color.new(color.purple, 85), "CPR")
 plot(showLevels and not newDay ? P : na, "Pivot", color.new(color.purple, 30), 1, plot.style_linebr)
 plot(showLevels and not newDay ? R1 : na, "R1", color.new(color.green, 30), 1, plot.style_linebr)
 plot(showLevels and not newDay ? S1 : na, "S1", color.new(color.red, 30), 1, plot.style_linebr)
+plotshape((sigL or sigS) and not (buyCE or buyPE), "Signal seen, no trade taken", shape.circle, location.abovebar, color.blue, size = size.tiny)
 plotshape(skipRR and entryTime, "Skipped: target too near", shape.xcross, location.abovebar, color.gray, size = size.tiny)
-plotshape(not easyMode and swpL == bar_index, "Sweep low", shape.triangleup, location.belowbar, color.orange, size = size.tiny)
-plotshape(not easyMode and swpH == bar_index, "Sweep high", shape.triangledown, location.abovebar, color.orange, size = size.tiny)
+plotshape(smcMode and swpL == bar_index, "Sweep low", shape.triangleup, location.belowbar, color.orange, size = size.tiny)
+plotshape(smcMode and swpH == bar_index, "Sweep high", shape.triangledown, location.abovebar, color.orange, size = size.tiny)
