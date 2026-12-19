@@ -21,6 +21,8 @@ if any(x <= 0 for x in cfg["premium_divisors"]):
     p.error("divisors must be above zero")
 end = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize() - pd.Timedelta(days=1)
 start = end - pd.Timedelta(days=45 if a.mode == "smoke" else int(a.years * 365.25) - 5)
+if a.mode == "full" and start.day > 1:              # whole months only, so saved months are reused
+    start = (start + pd.offsets.MonthBegin(1)).normalize()
 if a.mode != "backtest-only" and not dd.download(start, end):
     raise SystemExit("Time limit reached before all months were downloaded. Finished months are kept: run the workflow again.")
 spot = dd.load_spot(start, end)

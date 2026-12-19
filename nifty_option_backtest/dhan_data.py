@@ -32,28 +32,33 @@ def headers():
 
 
 def post(path, body):
-    for attempt in range(6):
+    seen = ""
+    for attempt in range(12):
         with _lock:                                   # about 4.5 requests (Dhan allows 5) a second in total
             time.sleep(max(0, _next[0] - time.monotonic()))
             _next[0] = time.monotonic() + 0.22
         try:
             r = requests.post(API + path, json=body, headers=headers(), timeout=90)
         except requests.RequestException as e:
-            if attempt == 5:
-                raise DhanError(f"Network failure: {type(e).__name__}")
-            time.sleep(2 ** attempt)
+            seen = type(e).__name__
+            time.sleep(min(60, 2 ** attempt))
             continue
         if r.status_code == 200:
             return r.json()
         if r.status_code in (401, 403):
             raise DhanError(f"HTTP {r.status_code}: token expired or Data API plan not active. {r.text[:200]}")
-        if r.status_code == 429 or r.status_code >= 500:
-            time.sleep(2 ** attempt)
+        if r.status_code == 429 or r.status_code >= 500 or "DH-904" in r.text:
+            seen = f"HTTP {r.status_code} {r.text[:150]}"
+            wait = min(60, 2 ** attempt)
+            with _lock:                               # every worker pauses, not only this one
+                _next[0] = max(_next[0], time.monotonic() + wait)
+            if attempt >= 3:
+                print(f"Dhan asked to slow down ({seen}); waiting {wait}s", flush=True)
             continue
         if "DH-907" in r.text:                        # Dhan's "no data" code
             return {}
         raise DhanError(f"HTTP {r.status_code}: {r.text[:300]}")
-    raise DhanError("Dhan kept rate-limiting or failing after 6 tries")
+    raise DhanError(f"Dhan kept refusing after 12 tries. Last answer: {seen}")
 
 
 def to_frame(block, cols):
