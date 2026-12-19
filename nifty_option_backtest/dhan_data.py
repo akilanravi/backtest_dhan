@@ -31,34 +31,45 @@ def headers():
     return h
 
 
-def post(path, body):
-    seen = ""
-    for attempt in range(12):
-        with _lock:                                   # about 4.5 requests (Dhan allows 5) a second in total
+def post(path, body, patience=90 * 60):
+    """Dhan blocks an account for a while after roughly 9,000 requests. Then try only every 10 minutes."""
+    errors, blocked = 0, None
+    while True:
+        with _lock:                                   # about 4.5 requests a second in total (Dhan allows 5)
             time.sleep(max(0, _next[0] - time.monotonic()))
             _next[0] = time.monotonic() + 0.22
         try:
             r = requests.post(API + path, json=body, headers=headers(), timeout=90)
         except requests.RequestException as e:
-            seen = type(e).__name__
-            time.sleep(min(60, 2 ** attempt))
+            errors += 1
+            if errors > 8:
+                raise DhanError(f"Network failure: {type(e).__name__}")
+            time.sleep(min(60, 2 ** errors))
             continue
         if r.status_code == 200:
             return r.json()
+        if r.status_code == 429 or "DH-904" in r.text:
+            now = time.monotonic()
+            blocked = blocked or now
+            if now - blocked > patience:
+                raise DhanError(f"Still blocked by Dhan's request limit after {patience // 60} minutes")
+            wait = 5 if now - blocked < 30 else 600
+            with _lock:                               # every worker pauses, not only this one
+                _next[0] = max(_next[0], now + wait)
+            if wait > 5:
+                print(f"{time.strftime('%H:%M')} UTC: Dhan's request limit reached, trying again in 10 minutes", flush=True)
+            continue
         if r.status_code in (401, 403):
             raise DhanError(f"HTTP {r.status_code}: token expired or Data API plan not active. {r.text[:200]}")
-        if r.status_code == 429 or r.status_code >= 500 or "DH-904" in r.text:
-            seen = f"HTTP {r.status_code} {r.text[:150]}"
-            wait = min(60, 2 ** attempt)
-            with _lock:                               # every worker pauses, not only this one
-                _next[0] = max(_next[0], time.monotonic() + wait)
-            if attempt >= 3:
-                print(f"Dhan asked to slow down ({seen}); waiting {wait}s", flush=True)
+        if r.status_code >= 500:
+            errors += 1
+            if errors > 8:
+                raise DhanError(f"Dhan server error HTTP {r.status_code}: {r.text[:200]}")
+            time.sleep(min(60, 2 ** errors))
             continue
         if "DH-907" in r.text:                        # Dhan's "no data" code
             return {}
         raise DhanError(f"HTTP {r.status_code}: {r.text[:300]}")
-    raise DhanError(f"Dhan kept refusing after 12 tries. Last answer: {seen}")
 
 
 def to_frame(block, cols):

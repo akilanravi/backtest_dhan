@@ -258,3 +258,22 @@ def test_far_strikes_only_when_needed():
 def test_pairs():
     d = list(pd.bdate_range("2026-01-05", periods=6))
     assert dd.pairs(d) == [(d[0], d[1]), (d[2], d[3]), (d[4], d[4]), (d[5], d[5])]
+
+
+def test_waits_out_the_request_limit(monkeypatch):
+    class R:
+        def __init__(self, code, text):
+            self.status_code, self.text = code, text
+
+        def json(self):
+            return {"ok": 1}
+    clock, answers = [0.0], [R(429, "DH-904")] * 9 + [R(200, "")]
+    monkeypatch.setattr(dd.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dd.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(dd, "_next", [0.0])
+    monkeypatch.setattr(dd, "headers", dict)
+    monkeypatch.setattr(dd.requests, "post", lambda *a, **k: answers.pop(0))
+    assert dd.post("x", {}) == {"ok": 1} and clock[0] < 2400
+    answers[:] = [R(429, "DH-904")] * 50
+    with pytest.raises(dd.DhanError):
+        dd.post("x", {})
