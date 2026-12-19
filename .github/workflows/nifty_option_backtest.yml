@@ -41,7 +41,7 @@ jobs:
           YEARS: ${{ inputs.years }}
           DIVISORS: ${{ inputs.divisors }}
         run: |
-          if [ "$MODE" = probe ]; then python probe.py; else python run.py --mode "$MODE" --years "$YEARS" --divisors "$DIVISORS"; fi
+          if [ "$MODE" = probe ]; then python probe.py; else python run.py --mode "$MODE" --years "$YEARS" --divisors "$DIVISORS" && python audit.py; fi
       - uses: actions/cache/save@v4
         if: always()
         with:
