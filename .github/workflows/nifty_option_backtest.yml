@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'smoke = last 45 days (run this first), full = all years'
+        description: 'smoke = last 45 days (run this first), full = all years, podcast = only the 2 podcast rules on saved data'
         type: choice
-        options: [smoke, full, probe]
+        options: [smoke, full, probe, podcast]
         default: smoke
       years:
         description: 'Years for full mode (Dhan keeps up to 5)'
@@ -41,7 +41,7 @@ jobs:
           YEARS: ${{ inputs.years }}
           DIVISORS: ${{ inputs.divisors }}
         run: |
-          if [ "$MODE" = probe ]; then python probe.py; else python run.py --mode "$MODE" --years "$YEARS" --divisors "$DIVISORS" && python audit.py; fi
+          if [ "$MODE" = probe ]; then python probe.py; elif [ "$MODE" = podcast ]; then python podcast.py; else python run.py --mode "$MODE" --years "$YEARS" --divisors "$DIVISORS" && python audit.py; fi
       - uses: actions/cache/save@v4
         if: always()
         with:
