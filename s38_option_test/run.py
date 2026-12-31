@@ -27,7 +27,7 @@ def simulate(S, m, e, s, fixed):
 def main():
     t0 = time.time(); need = collections.defaultdict(set)
     for r in T.itertuples():
-        for n in range(r.dn, r.up + 1): need[(r.side, n)].add(r.d)
+        for n in range(-r.up, -r.dn + 1): need[(r.side, n)].add(r.d)
     jobs = [(a, side, n if side == "CE" else -n, b) for (side, n), ds in need.items() for a, b in dd.pairs(sorted(ds))]
     print(len(T), "trades", len(days), "days", len(jobs), "requests", flush=True)
     refused = []
